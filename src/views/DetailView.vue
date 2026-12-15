@@ -98,10 +98,6 @@ const runtimeMinutes = computed<number | null>(() => {
 const ratingKp = computed<number | null>(() => externalRatings.value?.rating_kp ?? null)
 const ratingImdb = computed<number | null>(() => externalRatings.value?.rating_imdb ?? null)
 
-const hasAnyExternalRating = computed(
-    () => ratingKp.value != null || ratingImdb.value != null
-)
-
 function formatRuntime(minutes: number | null | undefined): string {
     if (!minutes || minutes <= 0) return ''
     const h = Math.floor(minutes / 60)
