@@ -144,6 +144,88 @@ pub struct MediaItem {
     pub missing: bool,
     pub scanned_at: i64,
     pub updated_at: i64,
+    pub tmdb_attempted_at: Option<i64>,
+}
+
+// ─── media_items: единый список колонок + маппер строки ─────────────────────
+//
+// Все SELECT-ы по media_items ОБЯЗАНЫ использовать MEDIA_COLS + row_to_item
+// через collect_items (или query_row для одиночной строки).
+//
+// При добавлении колонки в MediaItem:
+//   1) добавить её в MEDIA_COLS (в конец — чтобы не сдвигать индексы),
+//   2) добавить поле в row_to_item (в тот же индекс),
+//   3) прогнать `cargo test` — media_cols_matches_constructor поймает разъезд.
+//
+// История: этот список трижды разъезжался с конструктором
+// (LUMI-26a backdrop_path, LUMI-28 missing, LUMI-29 tmdb_attempted_at),
+// каждый раз диагностировался как «пустая библиотека / пустой Undefined».
+pub const MEDIA_COLS: &str =
+    "uid, path, name, media_type, tmdb_id, title, original_title, overview, \
+     poster_path, backdrop_path, rating, release_date, parsed_title, parsed_year, season, episode, \
+     episode_name, episode_overview, episode_still_path, episode_meta_fetched, \
+     trailer_key, trailer_fetched, missing, scanned_at, updated_at, tmdb_attempted_at";
+
+fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
+    Ok(MediaItem {
+        uid: row.get(0)?,
+        path: row.get(1)?,
+        name: row.get(2)?,
+        media_type: row.get(3)?,
+        tmdb_id: row.get(4)?,
+        title: row.get(5)?,
+        original_title: row.get(6)?,
+        overview: row.get(7)?,
+        poster_path: row.get(8)?,
+        backdrop_path: row.get(9)?,
+        rating: row.get(10)?,
+        release_date: row.get(11)?,
+        parsed_title: row.get(12)?,
+        parsed_year: row.get(13)?,
+        season: row.get(14)?,
+        episode: row.get(15)?,
+        episode_name: row.get(16)?,
+        episode_overview: row.get(17)?,
+        episode_still_path: row.get(18)?,
+        episode_meta_fetched: row.get::<_, i64>(19)? != 0,
+        trailer_key: row.get(20)?,
+        trailer_fetched: row.get::<_, i64>(21)? != 0,
+        missing: row.get::<_, i64>(22)? != 0,
+        scanned_at: row.get(23)?,
+        updated_at: row.get(24)?,
+        tmdb_attempted_at: row.get(25)?,
+    })
+}
+
+fn collect_items<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    ctx: &str,
+) -> Vec<MediaItem> {
+    let mut stmt = match conn.prepare(sql) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::log_info!("{} prepare error: {}", ctx, e);
+            return Vec::new();
+        }
+    };
+    let rows = stmt.query_map(params, row_to_item);
+    match rows {
+        Ok(iter) => iter
+            .filter_map(|r| match r {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    crate::log_info!("{} row error: {}", ctx, e);
+                    None
+                }
+            })
+            .collect(),
+        Err(e) => {
+            crate::log_info!("{} query error: {}", ctx, e);
+            Vec::new()
+        }
+    }
 }
 
 /// LUMI-31: внешние рейтинги и fallback длительности сериала.
@@ -258,7 +340,8 @@ pub fn init_schema(conn: &Connection) -> SqlResult<()> {
     trailer_fetched INTEGER NOT NULL DEFAULT 0,
     missing INTEGER NOT NULL DEFAULT 0,
     scanned_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    tmdb_attempted_at INTEGER
 )",
         [],
     )?;
@@ -266,7 +349,6 @@ pub fn init_schema(conn: &Connection) -> SqlResult<()> {
     // Defensive: если старая cache.db — добавим недостающие колонки.
     // Штатно (по ARCHITECTURE) cache.db стирается при изменении схемы.
     ensure_media_item_columns(conn)?;
-
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_media_tmdb ON media_items(tmdb_id)",
         [],
@@ -332,6 +414,21 @@ fn ensure_media_item_columns(conn: &Connection) -> SqlResult<()> {
         "ALTER TABLE media_items ADD COLUMN episode_runtime INTEGER",
     )?;
 
+    Ok(())
+}
+
+fn ensure_column_tmdb_attempted_at(conn: &Connection) -> SqlResult<()> {
+    let has: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('media_items') WHERE name = 'tmdb_attempted_at'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has == 0 {
+        conn.execute(
+            "ALTER TABLE media_items ADD COLUMN tmdb_attempted_at INTEGER",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -495,7 +592,7 @@ pub fn insert_media_item(conn: &Connection, item: &MediaItem) -> SqlResult<()> {
           episode_name, episode_overview, episode_still_path, episode_runtime,
           episode_meta_fetched,
           trailer_key, trailer_fetched, missing,
-          scanned_at, updated_at)
+          scanned_at, updated_at, tmdb_attempted_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
                  ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
         rusqlite::params![
@@ -530,6 +627,7 @@ pub fn insert_media_item(conn: &Connection, item: &MediaItem) -> SqlResult<()> {
             if item.missing { 1i64 } else { 0i64 },
             item.scanned_at,
             item.updated_at,
+            item.tmdb_attempted_at,
         ],
     )?;
     Ok(())
@@ -995,6 +1093,7 @@ mod tests {
             missing: false,
             scanned_at: 0,
             updated_at: 0,
+            tmdb_attempted_at: None,
         }
     }
 
