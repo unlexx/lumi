@@ -24,15 +24,12 @@ pub fn is_portable() -> bool {
     *PORTABLE.get().unwrap_or(&false)
 }
 
-/// Директория, где лежит исполняемый файл.
-/// None — если ОС не дала ответ (крайне редко).
 fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
 }
 
-/// Корень portable-режима: <exe_dir>/lumi-data/
 fn portable_root() -> PathBuf {
     exe_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -67,7 +64,6 @@ impl AppState {
         self.player_active.load(Ordering::SeqCst)
     }
 
-    /// Кладёт child mpv в state. Старый (если был) — убивается.
     pub fn set_mpv_child(&self, child: Child) {
         let mut guard = self.mpv_child.lock().expect("mpv_child mutex poisoned");
         if let Some(mut old) = guard.take() {
@@ -76,7 +72,6 @@ impl AppState {
         *guard = Some(child);
     }
 
-    /// Забирает child mpv из state.
     pub fn take_mpv_child(&self) -> Option<Child> {
         self.mpv_child
             .lock()
@@ -85,8 +80,6 @@ impl AppState {
     }
 }
 
-/// Корень для settings.json / folders.json.
-/// Portable → <exe_dir>/lumi-data/; иначе → ProjectDirs::config_dir().
 pub fn config_root() -> PathBuf {
     if is_portable() {
         let dir = portable_root();
@@ -97,8 +90,6 @@ pub fn config_root() -> PathBuf {
     }
 }
 
-/// Корень для cache.db и posters/.
-/// Portable → <exe_dir>/lumi-data/; иначе → ProjectDirs::data_dir().
 pub fn data_root() -> PathBuf {
     if is_portable() {
         let dir = portable_root();
@@ -144,92 +135,12 @@ pub struct MediaItem {
     pub missing: bool,
     pub scanned_at: i64,
     pub updated_at: i64,
+    /// LUMI-29: unix timestamp последней неудачной попытки TMDB-матча
+    /// (только для записей с `tmdb_id IS NULL`). NULL — ещё не пробовали.
     pub tmdb_attempted_at: Option<i64>,
 }
 
-// ─── media_items: единый список колонок + маппер строки ─────────────────────
-//
-// Все SELECT-ы по media_items ОБЯЗАНЫ использовать MEDIA_COLS + row_to_item
-// через collect_items (или query_row для одиночной строки).
-//
-// При добавлении колонки в MediaItem:
-//   1) добавить её в MEDIA_COLS (в конец — чтобы не сдвигать индексы),
-//   2) добавить поле в row_to_item (в тот же индекс),
-//   3) прогнать `cargo test` — media_cols_matches_constructor поймает разъезд.
-//
-// История: этот список трижды разъезжался с конструктором
-// (LUMI-26a backdrop_path, LUMI-28 missing, LUMI-29 tmdb_attempted_at),
-// каждый раз диагностировался как «пустая библиотека / пустой Undefined».
-pub const MEDIA_COLS: &str =
-    "uid, path, name, media_type, tmdb_id, title, original_title, overview, \
-     poster_path, backdrop_path, rating, release_date, parsed_title, parsed_year, season, episode, \
-     episode_name, episode_overview, episode_still_path, episode_meta_fetched, \
-     trailer_key, trailer_fetched, missing, scanned_at, updated_at, tmdb_attempted_at";
-
-fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
-    Ok(MediaItem {
-        uid: row.get(0)?,
-        path: row.get(1)?,
-        name: row.get(2)?,
-        media_type: row.get(3)?,
-        tmdb_id: row.get(4)?,
-        title: row.get(5)?,
-        original_title: row.get(6)?,
-        overview: row.get(7)?,
-        poster_path: row.get(8)?,
-        backdrop_path: row.get(9)?,
-        rating: row.get(10)?,
-        release_date: row.get(11)?,
-        parsed_title: row.get(12)?,
-        parsed_year: row.get(13)?,
-        season: row.get(14)?,
-        episode: row.get(15)?,
-        episode_name: row.get(16)?,
-        episode_overview: row.get(17)?,
-        episode_still_path: row.get(18)?,
-        episode_meta_fetched: row.get::<_, i64>(19)? != 0,
-        trailer_key: row.get(20)?,
-        trailer_fetched: row.get::<_, i64>(21)? != 0,
-        missing: row.get::<_, i64>(22)? != 0,
-        scanned_at: row.get(23)?,
-        updated_at: row.get(24)?,
-        tmdb_attempted_at: row.get(25)?,
-    })
-}
-
-fn collect_items<P: rusqlite::Params>(
-    conn: &Connection,
-    sql: &str,
-    params: P,
-    ctx: &str,
-) -> Vec<MediaItem> {
-    let mut stmt = match conn.prepare(sql) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::log_info!("{} prepare error: {}", ctx, e);
-            return Vec::new();
-        }
-    };
-    let rows = stmt.query_map(params, row_to_item);
-    match rows {
-        Ok(iter) => iter
-            .filter_map(|r| match r {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    crate::log_info!("{} row error: {}", ctx, e);
-                    None
-                }
-            })
-            .collect(),
-        Err(e) => {
-            crate::log_info!("{} query error: {}", ctx, e);
-            Vec::new()
-        }
-    }
-}
-
 /// LUMI-31: внешние рейтинги и fallback длительности сериала.
-/// Ключ — `(tmdb_id, media_type)`, не `uid` файла.
 #[derive(Debug, Clone)]
 pub struct ExternalRatings {
     pub tmdb_id: u32,
@@ -255,8 +166,6 @@ pub struct WatchInfo {
     pub duration: Option<f64>,
 }
 
-/// UID файла = хеш от имени файла (с расширением).
-/// Используется как первичный ключ в media_items.
 pub fn file_uid(name: &str) -> String {
     use xxhash_rust::xxh64::xxh64;
     format!("{:016x}", xxh64(name.as_bytes(), 0))
@@ -273,8 +182,6 @@ pub fn db_path() -> PathBuf {
 }
 
 pub fn posters_dir() -> PathBuf {
-    // В обычном режиме posters лежат в cache_dir (как было раньше),
-    // в portable — в data_root/posters.
     let base = if is_portable() {
         data_root()
     } else {
@@ -346,9 +253,8 @@ pub fn init_schema(conn: &Connection) -> SqlResult<()> {
         [],
     )?;
 
-    // Defensive: если старая cache.db — добавим недостающие колонки.
-    // Штатно (по ARCHITECTURE) cache.db стирается при изменении схемы.
     ensure_media_item_columns(conn)?;
+
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_media_tmdb ON media_items(tmdb_id)",
         [],
@@ -357,7 +263,6 @@ pub fn init_schema(conn: &Connection) -> SqlResult<()> {
         "CREATE INDEX IF NOT EXISTS idx_media_type ON media_items(media_type)",
         [],
     )?;
-
     conn.execute(
         "CREATE TABLE IF NOT EXISTS watch_status (
         file_path TEXT PRIMARY KEY,
@@ -368,9 +273,6 @@ pub fn init_schema(conn: &Connection) -> SqlResult<()> {
     )",
         [],
     )?;
-
-    // LUMI-31: внешние рейтинги (Кинопоиск/IMDb) и fallback длительности сериала.
-    // Ключ — (tmdb_id, media_type), а не uid файла.
     conn.execute(
         "CREATE TABLE IF NOT EXISTS external_ratings (
         tmdb_id INTEGER NOT NULL,
@@ -413,22 +315,11 @@ fn ensure_media_item_columns(conn: &Connection) -> SqlResult<()> {
         "episode_runtime",
         "ALTER TABLE media_items ADD COLUMN episode_runtime INTEGER",
     )?;
-
-    Ok(())
-}
-
-fn ensure_column_tmdb_attempted_at(conn: &Connection) -> SqlResult<()> {
-    let has: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('media_items') WHERE name = 'tmdb_attempted_at'",
-        [],
-        |row| row.get(0),
+    add_if_missing(
+        "tmdb_attempted_at",
+        "ALTER TABLE media_items ADD COLUMN tmdb_attempted_at INTEGER",
     )?;
-    if has == 0 {
-        conn.execute(
-            "ALTER TABLE media_items ADD COLUMN tmdb_attempted_at INTEGER",
-            [],
-        )?;
-    }
+
     Ok(())
 }
 
@@ -544,7 +435,7 @@ pub fn find_by_uid(conn: &Connection, uid: &str) -> Option<MediaItem> {
                 episode_name, episode_overview, episode_still_path, episode_runtime,
                 episode_meta_fetched,
                 trailer_key, trailer_fetched, missing,
-                scanned_at, updated_at
+                scanned_at, updated_at, tmdb_attempted_at
          FROM media_items WHERE uid = ?1",
         rusqlite::params![uid],
         |row| {
@@ -576,6 +467,7 @@ pub fn find_by_uid(conn: &Connection, uid: &str) -> Option<MediaItem> {
                 missing: row.get::<_, i64>(24)? != 0,
                 scanned_at: row.get(25)?,
                 updated_at: row.get(26)?,
+                tmdb_attempted_at: row.get(27)?,
             })
         },
     )
@@ -594,7 +486,7 @@ pub fn insert_media_item(conn: &Connection, item: &MediaItem) -> SqlResult<()> {
           trailer_key, trailer_fetched, missing,
           scanned_at, updated_at, tmdb_attempted_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
         rusqlite::params![
             item.uid,
             item.path,
@@ -617,11 +509,7 @@ pub fn insert_media_item(conn: &Connection, item: &MediaItem) -> SqlResult<()> {
             item.episode_overview,
             item.episode_still_path,
             item.episode_runtime,
-            if item.episode_meta_fetched {
-                1i64
-            } else {
-                0i64
-            },
+            if item.episode_meta_fetched { 1i64 } else { 0i64 },
             item.trailer_key,
             if item.trailer_fetched { 1i64 } else { 0i64 },
             if item.missing { 1i64 } else { 0i64 },
@@ -680,8 +568,6 @@ pub fn update_tmdb(
     Ok(())
 }
 
-/// Батч-обновление TMDB-данных для списка uid.
-/// Используется при ручном сопоставлении сериала — обновляем все эпизоды разом.
 pub fn update_tmdb_for_uids(
     conn: &Connection,
     uids: &[String],
@@ -735,7 +621,7 @@ pub fn get_all_media_items(conn: &Connection) -> Vec<MediaItem> {
                 episode_name, episode_overview, episode_still_path, episode_runtime,
                 episode_meta_fetched,
                 trailer_key, trailer_fetched, missing,
-                scanned_at, updated_at
+                scanned_at, updated_at, tmdb_attempted_at
          FROM media_items
          WHERE missing = 0",
     ) {
@@ -772,6 +658,7 @@ pub fn get_all_media_items(conn: &Connection) -> Vec<MediaItem> {
             missing: row.get::<_, i64>(24)? != 0,
             scanned_at: row.get(25)?,
             updated_at: row.get(26)?,
+            tmdb_attempted_at: row.get(27)?,
         })
     });
 
@@ -797,8 +684,8 @@ pub fn get_undefined(conn: &Connection) -> Vec<MediaItem> {
         "SELECT uid, path, name, media_type, tmdb_id, title, original_title, overview, poster_path, backdrop_path,
                 rating, runtime_minutes, release_date, parsed_title, parsed_year, season, episode,
                 episode_name, episode_overview, episode_still_path, episode_runtime,
-                episode_meta_fetched, trailer_key, trailer_fetched,
-                scanned_at, updated_at
+                episode_meta_fetched, trailer_key, trailer_fetched, missing,
+                scanned_at, updated_at, tmdb_attempted_at
          FROM media_items
          WHERE tmdb_id IS NULL AND missing = 0",
     ) {
@@ -832,12 +719,10 @@ pub fn get_undefined(conn: &Connection) -> Vec<MediaItem> {
             episode_meta_fetched: row.get::<_, i64>(21)? != 0,
             trailer_key: row.get(22)?,
             trailer_fetched: row.get::<_, i64>(23)? != 0,
-            // get_undefined фильтрует `missing = 0` в SQL, но поле в структуре
-            // всё равно нужно — читаем из несуществующей колонки нельзя,
-            // поэтому в SELECT добавлен `missing` в конец.
             missing: row.get::<_, i64>(24)? != 0,
             scanned_at: row.get(25)?,
             updated_at: row.get(26)?,
+            tmdb_attempted_at: row.get(27)?,
         })
     });
 
@@ -881,9 +766,6 @@ pub fn update_episode_meta(
     Ok(())
 }
 
-/// Читает состояние трейлера для uid.
-/// None — если uid не найден.
-/// Some((trailer_key, trailer_fetched)).
 pub fn get_trailer_state(conn: &Connection, uid: &str) -> Option<(Option<String>, bool)> {
     conn.query_row(
         "SELECT trailer_key, trailer_fetched FROM media_items WHERE uid = ?1",
@@ -894,7 +776,6 @@ pub fn get_trailer_state(conn: &Connection, uid: &str) -> Option<(Option<String>
     .unwrap_or(None)
 }
 
-/// Пишет ключ трейлера (или NULL, если трейлера нет) и выставляет trailer_fetched = 1.
 pub fn set_trailer(conn: &Connection, uid: &str, trailer_key: Option<&str>) -> SqlResult<()> {
     let now = now_ts();
     conn.execute(
@@ -924,10 +805,6 @@ pub fn clear_missing(conn: &Connection, uid: &str) -> SqlResult<()> {
     Ok(())
 }
 
-/// Помечает `missing = 1` все записи, которые:
-///   - имеют `missing = 0` (уже помеченные не трогаем),
-///   - лежат под одной из `valid_folders`,
-///   - отсутствуют в `found_uids` (собранных со всех валидных папок).
 pub fn mark_missing_not_in(
     conn: &Connection,
     found_uids: &HashSet<String>,
@@ -960,8 +837,6 @@ pub fn mark_missing_not_in(
     Ok(candidates.len())
 }
 
-/// `true`, если `path` лежит внутри `folder` (по префиксу + разделителю).
-/// Голый `starts_with` не годится: `/movies` матчит `/movies2/a.mkv`.
 pub fn path_under_folder(path: &str, folder: &str) -> bool {
     if !path.starts_with(folder) {
         return false;
@@ -975,10 +850,94 @@ pub fn path_under_folder(path: &str, folder: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// LUMI-29: retry TMDB lookup for unmatched items
+// ---------------------------------------------------------------------------
+
+/// Возвращает несопоставленные элементы, которые пора повторить:
+/// `tmdb_id IS NULL`, `missing = 0`, и `tmdb_attempted_at` либо NULL
+/// (ещё не пробовали), либо старше `backoff_secs`.
+/// Сортировка — по `scanned_at` (сначала старые).
+pub fn get_unmatched_for_retry(
+    conn: &Connection,
+    backoff_secs: i64,
+    limit: usize,
+) -> Vec<MediaItem> {
+    let now = now_ts();
+    let cutoff = now - backoff_secs;
+
+    let mut stmt = match conn.prepare(
+        "SELECT uid, path, name, media_type, tmdb_id, title, original_title, overview,
+                poster_path, backdrop_path,
+                rating, runtime_minutes, release_date, parsed_title, parsed_year, season, episode,
+                episode_name, episode_overview, episode_still_path, episode_runtime,
+                episode_meta_fetched,
+                trailer_key, trailer_fetched, missing,
+                scanned_at, updated_at, tmdb_attempted_at
+         FROM media_items
+         WHERE tmdb_id IS NULL
+           AND missing = 0
+           AND (tmdb_attempted_at IS NULL OR tmdb_attempted_at <= ?1)
+         ORDER BY scanned_at ASC
+         LIMIT ?2",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+
+    let rows = stmt.query_map(rusqlite::params![cutoff, limit as i64], |row| {
+        Ok(MediaItem {
+            uid: row.get(0)?,
+            path: row.get(1)?,
+            name: row.get(2)?,
+            media_type: row.get(3)?,
+            tmdb_id: row.get(4)?,
+            title: row.get(5)?,
+            original_title: row.get(6)?,
+            overview: row.get(7)?,
+            poster_path: row.get(8)?,
+            backdrop_path: row.get(9)?,
+            rating: row.get(10)?,
+            runtime_minutes: row.get(11)?,
+            release_date: row.get(12)?,
+            parsed_title: row.get(13)?,
+            parsed_year: row.get(14)?,
+            season: row.get(15)?,
+            episode: row.get(16)?,
+            episode_name: row.get(17)?,
+            episode_overview: row.get(18)?,
+            episode_still_path: row.get(19)?,
+            episode_runtime: row.get(20)?,
+            episode_meta_fetched: row.get::<_, i64>(21)? != 0,
+            trailer_key: row.get(22)?,
+            trailer_fetched: row.get::<_, i64>(23)? != 0,
+            missing: row.get::<_, i64>(24)? != 0,
+            scanned_at: row.get(25)?,
+            updated_at: row.get(26)?,
+            tmdb_attempted_at: row.get(27)?,
+        })
+    });
+
+    match rows {
+        Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Помечает запись как «попытка матча была» (сейчас). Используется при
+/// неудачном матче в retry-секции, чтобы не долбить TMDB каждый скан.
+pub fn mark_tmdb_attempted(conn: &Connection, uid: &str) -> SqlResult<()> {
+    let now = now_ts();
+    conn.execute(
+        "UPDATE media_items SET tmdb_attempted_at = ?1, updated_at = ?2 WHERE uid = ?3",
+        rusqlite::params![now, now, uid],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // LUMI-31: external ratings (poiskkino.dev)
 // ---------------------------------------------------------------------------
 
-/// Читает запись external_ratings по (tmdb_id, media_type).
 pub fn get_external_ratings(
     conn: &Connection,
     tmdb_id: u32,
@@ -1005,7 +964,6 @@ pub fn get_external_ratings(
     .unwrap_or(None)
 }
 
-/// Вставляет или обновляет запись external_ratings.
 pub fn upsert_external_ratings(conn: &Connection, r: &ExternalRatings) -> SqlResult<()> {
     conn.execute(
         "INSERT INTO external_ratings
@@ -1030,10 +988,6 @@ pub fn upsert_external_ratings(conn: &Connection, r: &ExternalRatings) -> SqlRes
     Ok(())
 }
 
-/// Средняя длительность эпизода сериала по уже загруженным `episode_runtime`.
-/// Возвращает `None`, если ни у одного эпизода длительность ещё не известна.
-/// Используется в сборке `TvShow` как fallback, когда `media_items.runtime_minutes`
-/// пуст (TMDB `episode_run_time` не дал значение).
 pub fn avg_episode_runtime(conn: &Connection, tmdb_id: u32) -> Option<u32> {
     let avg: Option<f64> = conn
         .query_row(
@@ -1046,6 +1000,55 @@ pub fn avg_episode_runtime(conn: &Connection, tmdb_id: u32) -> Option<u32> {
         .flatten();
 
     avg.map(|a| a.round() as u32)
+}
+
+// ---------------------------------------------------------------------------
+// LUMI-32: previous episode paths
+// ---------------------------------------------------------------------------
+
+/// Возвращает `path`'ы эпизодов того же шоу (тот же `tmdb_id`), которые
+/// идут строго раньше текущего `(season, episode)`.
+pub fn previous_episode_paths(conn: &Connection, current_path: &str) -> Vec<String> {
+    let current: Option<(Option<u32>, Option<u32>, Option<u32>, String)> = conn
+        .query_row(
+            "SELECT tmdb_id, season, episode, media_type FROM media_items WHERE path = ?1",
+            rusqlite::params![current_path],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .unwrap_or(None);
+
+    let Some((Some(tmdb_id), Some(season), Some(episode), media_type)) = current else {
+        return Vec::new();
+    };
+
+    if media_type != "tv_shows" {
+        return Vec::new();
+    }
+
+    let mut stmt = match conn.prepare(
+        "SELECT path FROM media_items
+         WHERE media_type = 'tv_shows'
+           AND tmdb_id = ?1
+           AND missing = 0
+           AND season IS NOT NULL
+           AND episode IS NOT NULL
+           AND (season < ?2 OR (season = ?2 AND episode < ?3))",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+
+    // Явная локальная переменная: обходит lifetime-ошибку с temporary
+    // в хвосте блока (MappedRows заимствует `stmt`).
+    let result: Vec<String> = match stmt.query_map(
+        rusqlite::params![tmdb_id, season, episode],
+        |row| row.get(0),
+    ) {
+        Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
+        Err(_) => Vec::new(),
+    };
+    result
 }
 
 #[cfg(test)]
@@ -1119,7 +1122,6 @@ mod tests {
     #[test]
     fn ensure_media_item_columns_is_idempotent() {
         let conn = test_conn();
-        // Повторный вызов не должен падать и не должен дублировать колонки.
         ensure_media_item_columns(&conn).unwrap();
         ensure_media_item_columns(&conn).unwrap();
         insert_media_item(&conn, &sample_item("u1", "/f/a.mkv")).unwrap();
@@ -1317,7 +1319,131 @@ mod tests {
         movie.tmdb_id = Some(42);
         movie.runtime_minutes = Some(120);
         insert_media_item(&conn, &movie).unwrap();
-        // У фильма нет episode_runtime — AVG по tv_shows пуст.
         assert_eq!(avg_episode_runtime(&conn, 42), None);
+    }
+
+    // --- LUMI-32: previous_episode_paths ---
+
+    fn sample_tv(uid: &str, tmdb_id: u32, season: u32, episode: u32) -> MediaItem {
+        let mut item = sample_item(uid, &format!("/tv/{}.mkv", uid));
+        item.media_type = "tv_shows".to_string();
+        item.tmdb_id = Some(tmdb_id);
+        item.season = Some(season);
+        item.episode = Some(episode);
+        item
+    }
+
+    #[test]
+    fn previous_episode_paths_returns_earlier_episodes_only() {
+        let conn = test_conn();
+        insert_media_item(&conn, &sample_tv("e1", 42, 1, 1)).unwrap();
+        insert_media_item(&conn, &sample_tv("e2", 42, 1, 2)).unwrap();
+        insert_media_item(&conn, &sample_tv("e3", 42, 2, 1)).unwrap();
+        insert_media_item(&conn, &sample_tv("e4", 42, 2, 2)).unwrap();
+
+        let prev = previous_episode_paths(&conn, "/tv/e3.mkv");
+        assert_eq!(prev.len(), 2);
+        assert!(prev.contains(&"/tv/e1.mkv".to_string()));
+        assert!(prev.contains(&"/tv/e2.mkv".to_string()));
+    }
+
+    #[test]
+    fn previous_episode_paths_empty_for_first_episode() {
+        let conn = test_conn();
+        insert_media_item(&conn, &sample_tv("e1", 42, 1, 1)).unwrap();
+        assert!(previous_episode_paths(&conn, "/tv/e1.mkv").is_empty());
+    }
+
+    #[test]
+    fn previous_episode_paths_ignores_other_shows() {
+        let conn = test_conn();
+        insert_media_item(&conn, &sample_tv("e1", 42, 1, 1)).unwrap();
+        insert_media_item(&conn, &sample_tv("e2", 99, 1, 1)).unwrap();
+        insert_media_item(&conn, &sample_tv("e3", 42, 1, 2)).unwrap();
+
+        let prev = previous_episode_paths(&conn, "/tv/e3.mkv");
+        assert_eq!(prev, vec!["/tv/e1.mkv".to_string()]);
+    }
+
+    #[test]
+    fn previous_episode_paths_empty_for_movie() {
+        let conn = test_conn();
+        insert_media_item(&conn, &sample_item("m1", "/m/a.mkv")).unwrap();
+        assert!(previous_episode_paths(&conn, "/m/a.mkv").is_empty());
+    }
+
+    #[test]
+    fn previous_episode_paths_empty_when_unknown_path() {
+        let conn = test_conn();
+        assert!(previous_episode_paths(&conn, "/nope.mkv").is_empty());
+    }
+
+    #[test]
+    fn previous_episode_paths_skips_missing() {
+        let conn = test_conn();
+        insert_media_item(&conn, &sample_tv("e1", 42, 1, 1)).unwrap();
+        insert_media_item(&conn, &sample_tv("e2", 42, 1, 2)).unwrap();
+        mark_missing(&conn, "e1").unwrap();
+        let prev = previous_episode_paths(&conn, "/tv/e2.mkv");
+        assert!(prev.is_empty());
+    }
+
+    // --- LUMI-29: get_unmatched_for_retry / mark_tmdb_attempted ---
+
+    fn sample_unmatched(uid: &str) -> MediaItem {
+        let mut item = sample_item(uid, &format!("/u/{}.mkv", uid));
+        item.tmdb_id = None;
+        item
+    }
+
+    #[test]
+    fn get_unmatched_for_retry_returns_never_attempted() {
+        let conn = test_conn();
+        insert_media_item(&conn, &sample_unmatched("u1")).unwrap();
+        let items = get_unmatched_for_retry(&conn, 3600, 50);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].uid, "u1");
+    }
+
+    #[test]
+    fn get_unmatched_for_retry_skips_recent_attempts() {
+        let conn = test_conn();
+        insert_media_item(&conn, &sample_unmatched("u1")).unwrap();
+        mark_tmdb_attempted(&conn, "u1").unwrap();
+        // Backoff 1 час, попытка только что — пропускаем.
+        let items = get_unmatched_for_retry(&conn, 3600, 50);
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn get_unmatched_for_retry_returns_old_attempts() {
+        let conn = test_conn();
+        insert_media_item(&conn, &sample_unmatched("u1")).unwrap();
+        // Искусственно ставим attempted_at в прошлое.
+        conn.execute(
+            "UPDATE media_items SET tmdb_attempted_at = 100 WHERE uid = 'u1'",
+            [],
+        )
+        .unwrap();
+        // Backoff 1 час; 100 — сильно раньше now.
+        let items = get_unmatched_for_retry(&conn, 3600, 50);
+        assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn get_unmatched_for_retry_skips_matched() {
+        let conn = test_conn();
+        insert_media_item(&conn, &sample_item("m1", "/m/a.mkv")).unwrap(); // tmdb_id = Some(1)
+        let items = get_unmatched_for_retry(&conn, 3600, 50);
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn mark_tmdb_attempted_updates_timestamp() {
+        let conn = test_conn();
+        insert_media_item(&conn, &sample_unmatched("u1")).unwrap();
+        assert!(find_by_uid(&conn, "u1").unwrap().tmdb_attempted_at.is_none());
+        mark_tmdb_attempted(&conn, "u1").unwrap();
+        assert!(find_by_uid(&conn, "u1").unwrap().tmdb_attempted_at.is_some());
     }
 }

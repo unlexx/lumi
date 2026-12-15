@@ -399,7 +399,7 @@ pub async fn scan_all(
         }
     }
 
-        // === Этап 3.5: retry для unmatched (LUMI-29) ===
+    // === Этап 3.5: retry для unmatched (LUMI-29) ===
     let retry_items: Vec<crate::cache::MediaItem> = {
         let conn = state.conn();
         crate::cache::get_unmatched_for_retry(
@@ -416,6 +416,17 @@ pub async fn scan_all(
         for item in retry_items.iter().filter(|i| i.media_type == "movie") {
             match crate::tmdb::get_or_fetch(&client, &api_key, &item.parsed_title, item.parsed_year).await {
                 Ok(Some(movie)) => {
+                    // LUMI-31: как в основной ветке — runtime из /movie/{id}.
+                    let runtime = match crate::tmdb::get_movie_runtime(&client, &api_key, movie.id).await {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            crate::log_info!(
+                                "  [retry] → runtime fetch failed (tmdb_id={}): {}",
+                                movie.id, e
+                            );
+                            None
+                        }
+                    };
                     let conn = state.conn();
                     let _ = crate::cache::update_tmdb(
                         &conn,
@@ -427,9 +438,10 @@ pub async fn scan_all(
                         movie.poster_path.as_deref(),
                         movie.backdrop_path.as_deref(),
                         movie.vote_average,
+                        runtime,
                         movie.release_date.as_deref(),
                     );
-                    crate::log_info!("  [retry] → Matched: {}", movie.title);
+                    crate::log_info!("  [retry] → Matched: {} (runtime {:?})", movie.title, runtime);
                 }
                 Ok(None) => {
                     let conn = state.conn();
@@ -454,6 +466,17 @@ pub async fn scan_all(
         for ((title, year), episodes) in retry_tv_groups {
             match crate::tmdb::get_or_fetch_tv(&client, &api_key, &title, year).await {
                 Ok(Some(tv)) => {
+                    // LUMI-31: runtime из /tv/{id}.
+                    let runtime = match crate::tmdb::get_tv_runtime(&client, &api_key, tv.id).await {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            crate::log_info!(
+                                "  [retry] → tv runtime fetch failed (tmdb_id={}): {}",
+                                tv.id, e
+                            );
+                            None
+                        }
+                    };
                     let uids: Vec<String> = episodes.iter().map(|e| e.uid.clone()).collect();
                     let conn = state.conn();
                     let _ = crate::cache::update_tmdb_for_uids(
@@ -466,12 +489,14 @@ pub async fn scan_all(
                         tv.poster_path.as_deref(),
                         tv.backdrop_path.as_deref(),
                         tv.vote_average,
+                        runtime,
                         tv.first_air_date.as_deref(),
                     );
                     crate::log_info!(
-                        "  [retry] → Matched TV: {} ({} episodes)",
+                        "  [retry] → Matched TV: {} ({} episodes, runtime {:?})",
                         tv.name,
-                        episodes.len()
+                        episodes.len(),
+                        runtime
                     );
                 }
                 Ok(None) => {
@@ -487,7 +512,6 @@ pub async fn scan_all(
             }
         }
     }
-
     // === Этап 4: сборка Library ===
     let conn = state.conn();
     let final_items = crate::cache::get_all_media_items(&conn);

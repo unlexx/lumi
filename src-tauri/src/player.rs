@@ -59,6 +59,41 @@ fn play_and_track(
         s.player_path.clone()
     };
 
+        // --- LUMI-32: пометить предыдущие эпизоды просмотренными ---------------
+    // Пользователь явно запустил серию N — все серии до неё считаем
+    // просмотренными. Делаем это ДО запуска mpv, чтобы UI обновился
+    // сразу (события улетят в LibraryView).
+    let marked_prev: Vec<String> = {
+        let conn = state.conn();
+        let prev = cache::previous_episode_paths(&conn, file_path);
+        if !prev.is_empty() {
+            if let Err(e) = cache::set_watched_bulk(&conn, &prev, true) {
+                crate::log_info!("LUMI-32: failed to mark previous episodes: {}", e);
+            }
+        }
+        prev
+    };
+
+    for p in &marked_prev {
+        app.emit(
+            "watch_status_updated",
+            serde_json::json!({
+                "path": p,
+                "watched": true,
+                "position": 0.0,
+                "duration": 0.0,
+            }),
+        )
+        .ok();
+    }
+    if !marked_prev.is_empty() {
+        crate::log_info!(
+            "LUMI-32: marked {} previous episodes as watched for {}",
+            marked_prev.len(),
+            file_path
+        );
+    }
+
     // --- Adaptive refresh rate --------------------------------------------
     // Гард захватывает текущий режим СРАЗУ. Дальше пытаемся подобрать
     // частоту под fps видео; если не выйдет — остаёмся на исходной,
