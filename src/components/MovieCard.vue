@@ -35,6 +35,16 @@ function formatTime(seconds: number): string {
   }
   return `${m}:${String(s).padStart(2, '0')}`
 }
+
+/** LUMI-31: минуты → «2 ч 15 мин» / «2 ч» / «45 мин». */
+function formatRuntime(minutes: number | null | undefined): string {
+  if (!minutes || minutes <= 0) return ''
+  const h = Math.floor(minutes / 60)
+  const m = minutes % 60
+  if (h > 0 && m > 0) return `${h} ч ${m} мин`
+  if (h > 0) return `${h} ч`
+  return `${m} мин`
+}
 </script>
 
 <template>
@@ -112,7 +122,10 @@ function formatTime(seconds: number): string {
     </MediaPoster>
 
     <div class="card-title">{{ movie.tmdb?.title || movie.parsed.title }}</div>
-    <div class="card-year">{{ movie.parsed.year || '' }}</div>
+<div class="card-year">
+  <span v-if="movie.parsed.year">{{ movie.parsed.year }}</span>
+  <span v-if="movie.tmdb?.runtime_minutes">{{ formatRuntime(movie.tmdb.runtime_minutes) }}</span>
+</div>
   </article>
 </template>
 
@@ -138,6 +151,10 @@ function formatTime(seconds: number): string {
 .card-year {
   font-size: 0.8rem;
   color: #888;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.5rem;
 }
 
 .menu-btn {

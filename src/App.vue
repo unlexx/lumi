@@ -67,6 +67,9 @@ useKeyboard({ currentView, withFullscreen: true, onEscape })
         <button :class="{ active: currentView === 'settings' }" @click="currentView = 'settings'">
           Настройки
         </button>
+        <button @click="onEscape">
+          X
+        </button>
       </nav>
     </header>
 

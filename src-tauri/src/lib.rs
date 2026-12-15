@@ -6,6 +6,7 @@ mod logger;
 mod mpv;
 mod parser;
 mod player;
+mod ratings;
 mod scanner;
 mod settings;
 mod tmdb;
@@ -58,6 +59,7 @@ pub fn run() {
             tmdb::get_trailer_thumbnail,
             tmdb::get_youtube_search_url,
             tmdb::get_backdrop,
+            ratings::ensure_external_ratings,
             settings::get_settings,
             settings::update_settings,
             exit_app,

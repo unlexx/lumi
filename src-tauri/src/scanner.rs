@@ -30,9 +30,11 @@ pub struct TmdbInfo {
     pub poster_url: Option<String>,
     pub backdrop_path: Option<String>,
     pub rating: Option<f64>,
+    /// LUMI-31: длительность фильма (минуты, TMDB `runtime`) или
+    /// средняя длительность эпизода сериала (`episode_run_time.first()`,
+    /// fallback — среднее по `episode_runtime`). `None`, если TMDB не дал.
+    pub runtime_minutes: Option<u32>,
 }
-
-// В Rust (scanner.rs или новый tv.rs)
 
 #[derive(Serialize, Clone)]
 pub struct TvShow {
@@ -63,6 +65,8 @@ pub struct Episode {
     pub episode_still_path: Option<String>,
     pub episode_still_local: Option<String>,
     pub episode_meta_fetched: bool,
+    /// LUMI-31: длительность эпизода (минуты, TMDB `runtime`).
+    pub episode_runtime: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -110,7 +114,6 @@ pub async fn scan_all(
     let mut new_uids: Vec<String> = Vec::new();
 
     // === Этап 1: сканирование файлов ===
-    // Lock держим на весь этап. Внутри нет .await — безопасно.
     crate::log_info!("[scan] acquiring conn lock for stage 1");
     {
         let conn = state.conn();
@@ -164,16 +167,13 @@ pub async fn scan_all(
 
                 if let Some(existing) = crate::cache::find_by_uid(&conn, &uid) {
                     if existing.path != full_path {
-                        // Файл переместили внутри той же папки — обновляем путь, снимаем missing.
                         let _ = crate::cache::update_path(&conn, &uid, &full_path);
                     } else if existing.missing {
-                        // Путь тот же, файл вернулся (например, вернули сетевой диск) — снимаем флаг.
                         let _ = crate::cache::clear_missing(&conn, &uid);
                     }
                     continue;
                 }
 
-                // Новый файл — парсим и вставляем
                 let media_type_str = match folder.media_type {
                     crate::config::MediaType::Movie => "movie",
                     crate::config::MediaType::TvShows => "tv_shows",
@@ -189,8 +189,6 @@ pub async fn scan_all(
                         (parsed.title, parsed.year, None, None)
                     }
                     crate::config::MediaType::TvShows => {
-                        // Собираем имена родительских папок: [родитель, прародитель].
-                        // Глубже не идём — достаточно для структур Silo/Silo S01/file.mkv.
                         let parent_dirs: Vec<String> = file_path
                             .parent()
                             .map(|p| {
@@ -229,6 +227,7 @@ pub async fn scan_all(
                     poster_path: None,
                     backdrop_path: None,
                     rating: None,
+                    runtime_minutes: None,
                     release_date: None,
                     parsed_title,
                     parsed_year,
@@ -237,6 +236,7 @@ pub async fn scan_all(
                     episode_name: None,
                     episode_overview: None,
                     episode_still_path: None,
+                    episode_runtime: None,
                     trailer_key: None,
                     episode_meta_fetched: false,
                     trailer_fetched: false,
@@ -254,7 +254,7 @@ pub async fn scan_all(
                 new_uids.push(uid);
             }
         }
-    } // lock отпущен
+    }
     crate::log_info!("=== New files: {} ===", new_uids.len());
 
     // === Этап 1.5: пометка missing ===
@@ -270,6 +270,7 @@ pub async fn scan_all(
             Err(e) => crate::log_info!("Failed to mark missing: {}", e),
         }
     }
+
     // === Этап 2: TMDB для новых фильмов ===
     let new_movies: Vec<crate::cache::MediaItem> = {
         let conn = state.conn();
@@ -278,7 +279,7 @@ pub async fn scan_all(
             .into_iter()
             .filter(|i| new_uids.contains(&i.uid) && i.media_type == "movie")
             .collect()
-    }; // lock отпущен
+    };
 
     crate::log_info!("=== TMDB lookup for {} new movies ===", new_movies.len());
 
@@ -287,6 +288,23 @@ pub async fn scan_all(
             .await
         {
             Ok(Some(movie)) => {
+                // LUMI-31: `/search/movie` не отдаёт `runtime` — идём в `/movie/{id}`.
+                // Ошибка сети не критична: сохраняем фильм без длительности.
+                let runtime = match crate::tmdb::get_movie_runtime(&client, &api_key, movie.id)
+                    .await
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        crate::log_info!(
+                            "  → runtime fetch failed for '{}' (tmdb_id={}): {}",
+                            movie.title,
+                            movie.id,
+                            e
+                        );
+                        None
+                    }
+                };
+
                 let conn = state.conn();
                 let _ = crate::cache::update_tmdb(
                     &conn,
@@ -298,10 +316,10 @@ pub async fn scan_all(
                     movie.poster_path.as_deref(),
                     movie.backdrop_path.as_deref(),
                     movie.vote_average,
+                    runtime,
                     movie.release_date.as_deref(),
                 );
-                // conn отпущен сразу
-                crate::log_info!("  → Matched: {}", movie.title);
+                crate::log_info!("  → Matched: {} (runtime {:?})", movie.title, runtime);
             }
             Ok(None) => {
                 crate::log_info!("  → No match for '{}'", item.parsed_title);
@@ -335,6 +353,20 @@ pub async fn scan_all(
     for ((title, year), episodes) in tv_groups {
         match crate::tmdb::get_or_fetch_tv(&client, &api_key, &title, year).await {
             Ok(Some(tv)) => {
+                // LUMI-31: `/search/tv` не отдаёт `episode_run_time` — идём в `/tv/{id}`.
+                let runtime = match crate::tmdb::get_tv_runtime(&client, &api_key, tv.id).await {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        crate::log_info!(
+                            "  → tv runtime fetch failed for '{}' (tmdb_id={}): {}",
+                            tv.name,
+                            tv.id,
+                            e
+                        );
+                        None
+                    }
+                };
+
                 let conn = state.conn();
                 for ep in &episodes {
                     let _ = crate::cache::update_tmdb(
@@ -347,11 +379,16 @@ pub async fn scan_all(
                         tv.poster_path.as_deref(),
                         tv.backdrop_path.as_deref(),
                         tv.vote_average,
+                        runtime,
                         tv.first_air_date.as_deref(),
                     );
                 }
-                // conn отпущен
-                crate::log_info!("  → Matched TV: {} ({} episodes)", tv.name, episodes.len());
+                crate::log_info!(
+                    "  → Matched TV: {} ({} episodes, runtime {:?})",
+                    tv.name,
+                    episodes.len(),
+                    runtime
+                );
             }
             Ok(None) => {
                 crate::log_info!("  → No match for TV '{}'", title);
@@ -474,11 +511,11 @@ pub fn get_continue_watching(
         .map(|w| ContinueItem {
             title: extract_title_from_path(&w.file_path),
             path: w.file_path,
-            poster_url: None, // заполним на фронтенде
+            poster_url: None,
             position: w.position,
             duration: w.duration,
             progress: w.position / w.duration,
-            media_type: MediaType::Movie, // заполним на фронтенде
+            media_type: MediaType::Movie,
         })
         .collect()
 }
@@ -501,14 +538,12 @@ pub fn set_watched_bulk(
 }
 
 fn build_library(items: Vec<crate::cache::MediaItem>, conn: &Connection) -> Library {
-    // Фильмы — только сопоставленные
     let movies: Vec<VideoFile> = items
         .iter()
         .filter(|i| i.media_type == "movie" && i.tmdb_id.is_some())
         .map(|i| media_item_to_video_file(i, conn))
         .collect();
 
-    // Сериалы — группировка
     let tv_shows = build_tv_shows(&items, conn);
 
     Library { movies, tv_shows }
@@ -525,11 +560,11 @@ fn media_item_to_video_file(item: &crate::cache::MediaItem, conn: &Connection) -
             .poster_path
             .as_ref()
             .map(|p| format!("https://image.tmdb.org/t/p/w500{}", p)),
-        backdrop_path: item.backdrop_path.clone(), // ← новое
+        backdrop_path: item.backdrop_path.clone(),
         rating: item.rating,
+        runtime_minutes: item.runtime_minutes,
     });
 
-    // watch info
     let watch = crate::cache::get_watch_info(conn, &item.path);
 
     VideoFile {
@@ -549,15 +584,12 @@ fn media_item_to_video_file(item: &crate::cache::MediaItem, conn: &Connection) -
 fn build_tv_shows(items: &[crate::cache::MediaItem], conn: &Connection) -> Vec<TvShow> {
     use std::collections::HashMap;
 
-    // Группируем эпизоды по (tmdb_id или parsed_title, year)
     let mut groups: HashMap<(Option<u32>, String), Vec<&crate::cache::MediaItem>> = HashMap::new();
 
     for item in items.iter().filter(|i| i.media_type == "tv_shows") {
-        // Пропускаем без season/episode
         if item.season.is_none() || item.episode.is_none() {
             continue;
         }
-        // Пропускаем несопоставленные (tmdb_id = None)
         if item.tmdb_id.is_none() {
             continue;
         }
@@ -575,7 +607,7 @@ fn build_tv_shows(items: &[crate::cache::MediaItem], conn: &Connection) -> Vec<T
             let season_num = ep.season.unwrap();
             let episode_num = ep.episode.unwrap();
 
-            let watch = crate::cache::get_watch_info(conn, &ep.path); // ← напрямую
+            let watch = crate::cache::get_watch_info(conn, &ep.path);
 
             let still_local = if ep.episode_still_path.is_some() {
                 let tmdb = tmdb_id.unwrap();
@@ -603,6 +635,7 @@ fn build_tv_shows(items: &[crate::cache::MediaItem], conn: &Connection) -> Vec<T
                 episode_still_path: ep.episode_still_path.clone(),
                 episode_still_local: still_local,
                 episode_meta_fetched: ep.episode_meta_fetched,
+                episode_runtime: ep.episode_runtime,
             });
         }
 
@@ -624,8 +657,13 @@ fn build_tv_shows(items: &[crate::cache::MediaItem], conn: &Connection) -> Vec<T
                 .poster_path
                 .as_ref()
                 .map(|p| format!("https://image.tmdb.org/t/p/w500{}", p)),
-            backdrop_path: first.backdrop_path.clone(), // ← новое
+            backdrop_path: first.backdrop_path.clone(),
             rating: first.rating,
+            // LUMI-31: `runtime_minutes` шоу-левел. Если TMDB `episode_run_time`
+            // не дал — fallback на среднее по уже загруженным `episode_runtime`.
+            runtime_minutes: first
+                .runtime_minutes
+                .or_else(|| crate::cache::avg_episode_runtime(conn, id)),
         });
 
         shows.push(TvShow {

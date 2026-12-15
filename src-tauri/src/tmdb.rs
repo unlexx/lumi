@@ -52,6 +52,8 @@ pub struct EpisodeMeta {
     pub overview: Option<String>,
     pub still_url: Option<String>,  // полный URL на TMDB (w300)
     pub still_path: Option<String>, // /abc123.jpg — для локального кэша
+    /// LUMI-31: длительность эпизода в минутах (TMDB `runtime`).
+    pub runtime: Option<u32>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -296,6 +298,72 @@ pub async fn get_or_fetch_tv(
     search_tv(client, api_key, title, year).await
 }
 
+/// LUMI-31: достаёт длительность фильма (минуты) из `/movie/{id}`.
+/// `/search/movie` поле `runtime` не отдаёт — нужен отдельный запрос.
+/// Ошибки возвращаются как `Err` — вызывающая сторона (scan_all) логирует
+/// и продолжает без длительности.
+pub async fn get_movie_runtime(
+    client: &Client,
+    api_key: &str,
+    tmdb_id: u32,
+) -> Result<Option<u32>, String> {
+    let url = format!(
+        "https://api.themoviedb.org/3/movie/{}?api_key={}&language=ru-RU",
+        tmdb_id, api_key
+    );
+
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!("TMDB status: {}", response.status()));
+    }
+
+    let raw: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("Parse error: {}", e))?;
+
+    Ok(raw["runtime"].as_u64().map(|v| v as u32))
+}
+
+/// LUMI-31: достаёт среднюю длительность эпизода шоу из `/tv/{id}`.
+/// `/search/tv` поле `episode_run_time` не отдаёт — нужен отдельный запрос.
+pub async fn get_tv_runtime(
+    client: &Client,
+    api_key: &str,
+    tmdb_id: u32,
+) -> Result<Option<u32>, String> {
+    let url = format!(
+        "https://api.themoviedb.org/3/tv/{}?api_key={}&language=ru-RU",
+        tmdb_id, api_key
+    );
+
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!("TMDB status: {}", response.status()));
+    }
+
+    let raw: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("Parse error: {}", e))?;
+
+    Ok(raw["episode_run_time"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32))
+}
+
 #[tauri::command]
 pub async fn search_tmdb_manual(
     state: tauri::State<'_, cache::AppState>,
@@ -387,6 +455,10 @@ pub struct MatchResult {
     pub overview: Option<String>,
     pub poster_url: Option<String>,
     pub rating: Option<f64>,
+    /// LUMI-31: длительность фильма (TMDB `runtime`) или средняя длительность
+    /// эпизода сериала (TMDB `episode_run_time.first()`). `None`, если TMDB
+    /// не дал поле.
+    pub runtime_minutes: Option<u32>,
 }
 
 #[tauri::command]
@@ -450,6 +522,18 @@ pub async fn apply_tmdb_match(
 
     let backdrop_path = raw["backdrop_path"].as_str().map(|s| s.to_string());
 
+    // LUMI-31: длительность из того же ответа, что уже запрошен.
+    // movie → runtime (минуты); tv → episode_run_time.first().
+    let runtime_minutes: Option<u32> = if media_type == "movie" {
+        raw["runtime"].as_u64().map(|v| v as u32)
+    } else {
+        raw["episode_run_time"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+    };
+
     let result = MatchResult {
         tmdb_id,
         title,
@@ -457,6 +541,7 @@ pub async fn apply_tmdb_match(
         overview: raw["overview"].as_str().map(|s| s.to_string()),
         poster_url: poster_url.clone(),
         rating: raw["vote_average"].as_f64(),
+        runtime_minutes,
     };
 
     let poster_path = result
@@ -481,6 +566,7 @@ pub async fn apply_tmdb_match(
         poster_path.as_deref(),
         backdrop_path.as_deref(),
         result.rating,
+        result.runtime_minutes,
         release_date,
     )
     .map_err(|e| e.to_string())?;
@@ -565,6 +651,9 @@ pub async fn fetch_episode_meta(
     let name = raw["name"].as_str().map(|s| s.to_string());
     let overview = raw["overview"].as_str().map(|s| s.to_string());
     let still_path = raw["still_path"].as_str().map(|s| s.to_string());
+    // LUMI-31: длительность эпизода в минутах (TMDB `runtime`).
+    let runtime = raw["runtime"].as_u64().map(|v| v as u32);
+
     let still_url = still_path
         .as_ref()
         .map(|p| format!("https://image.tmdb.org/t/p/w300{}", p));
@@ -574,6 +663,7 @@ pub async fn fetch_episode_meta(
         overview: overview.clone(),
         still_url,
         still_path: still_path.clone(),
+        runtime,
     };
 
     // Сохраняем в БД
@@ -584,6 +674,7 @@ pub async fn fetch_episode_meta(
         name.as_deref(),
         overview.as_deref(),
         still_path.as_deref(),
+        runtime,
     )
     .map_err(|e| e.to_string())?;
 
@@ -745,11 +836,6 @@ pub async fn fetch_trailer(
         _ => return Err(format!("Invalid media_type: {}", media_type)),
     };
 
-    let _url = format!(
-        "https://api.themoviedb.org/3/{}/{}/videos?api_key={}&language=ru-RU",
-        endpoint, tmdb_id, api_key
-    );
-
     let ru = fetch_videos_for(&client, endpoint, tmdb_id, &api_key, "ru-RU").await?;
     let en = fetch_videos_for(&client, endpoint, tmdb_id, &api_key, "en-US").await?;
 
@@ -841,11 +927,6 @@ pub async fn get_trailer_thumbnail(
 }
 
 /// Строит URL поиска YouTube для трейлера по данным `media_items`.
-///
-/// Приоритет запроса: локализованное `title` (обычно ru из TMDB) с суффиксом
-/// "трейлер" → `original_title` с "trailer" → имя файла без расширения.
-/// Домен — `www.youtube.com` (не youtu.be: это шортенер для конкретного видео,
-/// для поиска не подходит).
 #[tauri::command]
 pub fn get_youtube_search_url(
     state: tauri::State<'_, crate::cache::AppState>,
@@ -863,11 +944,7 @@ pub fn get_youtube_search_url(
 
     let (title, original_title, name) = row;
 
-    let query = build_youtube_query(
-        title.as_deref(),
-        original_title.as_deref(),
-        &name,
-    );
+    let query = build_youtube_query(title.as_deref(), original_title.as_deref(), &name);
 
     let encoded = urlencoding::encode(&query);
     let url = format!("https://www.youtube.com/results?search_query={}", encoded);
@@ -876,15 +953,6 @@ pub fn get_youtube_search_url(
     Ok(url)
 }
 
-/// Выбирает запрос для YouTube-поиска.
-///
-/// - Если `title` содержит кириллицу → `"<title> трейлер"` (ru-приоритет).
-/// - Иначе если `title` отличается от `original_title` → `"<title> трейлер"`
-///   (TMDB отдал локализацию, даже если она не кириллицей — например, немецкая;
-///   всё равно ищем по локализованному названию).
-/// - Иначе если `title` есть → `"<title> trailer"` (en/оригинал).
-/// - Иначе если `original_title` есть → `"<original_title> trailer"`.
-/// - Иначе — имя файла без расширения + `" trailer"`.
 fn build_youtube_query(
     title: Option<&str>,
     original_title: Option<&str>,
@@ -896,18 +964,10 @@ fn build_youtube_query(
     let has_cyrillic = |s: &str| s.chars().any(|c| matches!(c, '\u{0400}'..='\u{04FF}'));
 
     match (t, o) {
-        // Локализованное название с кириллицей → гарантированно ru, "трейлер".
         (Some(t), _) if has_cyrillic(t) => format!("{} трейлер", t),
-
-        // Локализованное отличается от оригинала → тоже "трейлер"
-        // (даже если это не кириллица — это не en-оригинал).
         (Some(t), Some(o)) if t != o => format!("{} трейлер", t),
-
-        // Локализованное == оригинал, либо оригинала нет → English-суффикс.
         (Some(t), _) => format!("{} trailer", t),
-
         (None, Some(o)) => format!("{} trailer", o),
-
         (None, None) => {
             let stem = std::path::Path::new(file_name)
                 .file_stem()
@@ -936,7 +996,6 @@ mod youtube_tests {
 
     #[test]
     fn same_title_gets_english_suffix() {
-        // Локализация отсутствует, TMDB отдаёт одно и то же название
         assert_eq!(
             build_youtube_query(Some("Inception"), Some("Inception"), "inception.mkv"),
             "Inception trailer"
@@ -976,11 +1035,10 @@ mod youtube_tests {
     }
 
     #[test]
-fn cyrillic_same_title_still_uses_russian_suffix() {
-    // Советский фильм: и оригинал, и локализация на кириллице.
-    assert_eq!(
-        build_youtube_query(Some("Ирония судьбы"), Some("Ирония судьбы"), "x.mkv"),
-        "Ирония судьбы трейлер"
-    );
-}
+    fn cyrillic_same_title_still_uses_russian_suffix() {
+        assert_eq!(
+            build_youtube_query(Some("Ирония судьбы"), Some("Ирония судьбы"), "x.mkv"),
+            "Ирония судьбы трейлер"
+        );
+    }
 }

@@ -57,6 +57,16 @@ function episodeLabel(ep: Episode): string {
   if (!season) return ''
   return `S${String(season.number).padStart(2, '0')}E${String(ep.number).padStart(2, '0')}`
 }
+
+/** LUMI-31: минуты → «2 ч 15 мин» / «2 ч» / «45 мин». */
+function formatRuntime(minutes: number | null | undefined): string {
+  if (!minutes || minutes <= 0) return ''
+  const h = Math.floor(minutes / 60)
+  const m = minutes % 60
+  if (h > 0 && m > 0) return `${h} ч ${m} мин`
+  if (h > 0) return `${h} ч`
+  return `${m} мин`
+}
 </script>
 
 <template>
@@ -137,16 +147,21 @@ function episodeLabel(ep: Episode): string {
 
     <div class="card-title">{{ show.title }}</div>
     <div class="card-year">
-      <template v-if="show.year">{{ show.year }} · </template>
-      <template v-if="allWatched()">
-        <span class="all-watched">✓ Все просмотрено</span>
-      </template>
-      <template v-else>
-        <span v-if="episodesWatched() === 0">{{ episodesTotal() }} сер.</span>
-        <span v-else>
-          Осталось {{ episodesTotal() - episodesWatched() }} из {{ episodesTotal() }}
-        </span>
-      </template>
+      <span class="year-left">
+        <template v-if="show.year">{{ show.year }} · </template>
+        <template v-if="allWatched()">
+          <span class="all-watched">✓ Все просмотрено</span>
+        </template>
+        <template v-else>
+          <span v-if="episodesWatched() === 0">{{ episodesTotal() }} сер.</span>
+          <span v-else>
+            Осталось {{ episodesTotal() - episodesWatched() }} из {{ episodesTotal() }}
+          </span>
+        </template>
+      </span>
+      <span v-if="show.tmdb?.runtime_minutes">
+        {{ formatRuntime(show.tmdb.runtime_minutes) }}
+      </span>
     </div>
   </article>
 </template>
@@ -173,6 +188,17 @@ function episodeLabel(ep: Episode): string {
 .card-year {
   font-size: 0.8rem;
   color: #888;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+.year-left {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .all-watched {
