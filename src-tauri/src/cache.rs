@@ -125,6 +125,9 @@ pub struct MediaItem {
     pub poster_path: Option<String>,
     pub backdrop_path: Option<String>,
     pub rating: Option<f64>,
+    /// LUMI-31: длительность фильма (минуты, TMDB `runtime`) либо
+    /// средняя длительность эпизода сериала (TMDB `episode_run_time.first()`).
+    pub runtime_minutes: Option<u32>,
     pub release_date: Option<String>,
     pub parsed_title: String,
     pub parsed_year: Option<u32>,
@@ -133,12 +136,27 @@ pub struct MediaItem {
     pub episode_name: Option<String>,
     pub episode_overview: Option<String>,
     pub episode_still_path: Option<String>,
+    /// LUMI-31: длительность конкретного эпизода (минуты, TMDB `runtime`).
+    pub episode_runtime: Option<u32>,
     pub episode_meta_fetched: bool,
     pub trailer_key: Option<String>,
     pub trailer_fetched: bool,
     pub missing: bool,
     pub scanned_at: i64,
     pub updated_at: i64,
+}
+
+/// LUMI-31: внешние рейтинги и fallback длительности сериала.
+/// Ключ — `(tmdb_id, media_type)`, не `uid` файла.
+#[derive(Debug, Clone)]
+pub struct ExternalRatings {
+    pub tmdb_id: u32,
+    pub media_type: String,
+    pub rating_kp: Option<f64>,
+    pub rating_imdb: Option<f64>,
+    pub series_length: Option<u32>,
+    pub fetched_at: i64,
+    pub found: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -225,6 +243,7 @@ pub fn init_schema(conn: &Connection) -> SqlResult<()> {
     poster_path TEXT,
     backdrop_path TEXT,
     rating REAL,
+    runtime_minutes INTEGER,
     release_date TEXT,
     parsed_title TEXT,
     parsed_year INTEGER,
@@ -233,6 +252,7 @@ pub fn init_schema(conn: &Connection) -> SqlResult<()> {
     episode_name TEXT,
     episode_overview TEXT,
     episode_still_path TEXT,
+    episode_runtime INTEGER,
     episode_meta_fetched INTEGER NOT NULL DEFAULT 0,
     trailer_key TEXT,
     trailer_fetched INTEGER NOT NULL DEFAULT 0,
@@ -243,9 +263,9 @@ pub fn init_schema(conn: &Connection) -> SqlResult<()> {
         [],
     )?;
 
-    // Defensive: если старая cache.db без колонки missing — добавим.
-    // Штатно (по ARCHITECTURE) cache.db стирается, но ALTER безопасен.
-    ensure_column_missing(conn)?;
+    // Defensive: если старая cache.db — добавим недостающие колонки.
+    // Штатно (по ARCHITECTURE) cache.db стирается при изменении схемы.
+    ensure_media_item_columns(conn)?;
 
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_media_tmdb ON media_items(tmdb_id)",
@@ -255,6 +275,7 @@ pub fn init_schema(conn: &Connection) -> SqlResult<()> {
         "CREATE INDEX IF NOT EXISTS idx_media_type ON media_items(media_type)",
         [],
     )?;
+
     conn.execute(
         "CREATE TABLE IF NOT EXISTS watch_status (
         file_path TEXT PRIMARY KEY,
@@ -266,21 +287,51 @@ pub fn init_schema(conn: &Connection) -> SqlResult<()> {
         [],
     )?;
 
+    // LUMI-31: внешние рейтинги (Кинопоиск/IMDb) и fallback длительности сериала.
+    // Ключ — (tmdb_id, media_type), а не uid файла.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS external_ratings (
+        tmdb_id INTEGER NOT NULL,
+        media_type TEXT NOT NULL,
+        rating_kp REAL,
+        rating_imdb REAL,
+        series_length INTEGER,
+        fetched_at INTEGER NOT NULL,
+        found INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (tmdb_id, media_type)
+    )",
+        [],
+    )?;
+
     Ok(())
 }
 
-fn ensure_column_missing(conn: &Connection) -> SqlResult<()> {
-    let has: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('media_items') WHERE name = 'missing'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has == 0 {
-        conn.execute(
-            "ALTER TABLE media_items ADD COLUMN missing INTEGER NOT NULL DEFAULT 0",
-            [],
+fn ensure_media_item_columns(conn: &Connection) -> SqlResult<()> {
+    let add_if_missing = |name: &str, sql: &str| -> SqlResult<()> {
+        let has: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('media_items') WHERE name = ?1",
+            rusqlite::params![name],
+            |row| row.get(0),
         )?;
-    }
+        if has == 0 {
+            conn.execute(sql, [])?;
+        }
+        Ok(())
+    };
+
+    add_if_missing(
+        "missing",
+        "ALTER TABLE media_items ADD COLUMN missing INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_if_missing(
+        "runtime_minutes",
+        "ALTER TABLE media_items ADD COLUMN runtime_minutes INTEGER",
+    )?;
+    add_if_missing(
+        "episode_runtime",
+        "ALTER TABLE media_items ADD COLUMN episode_runtime INTEGER",
+    )?;
+
     Ok(())
 }
 
@@ -392,8 +443,9 @@ pub fn find_by_uid(conn: &Connection, uid: &str) -> Option<MediaItem> {
     conn.query_row(
         "SELECT uid, path, name, media_type, tmdb_id, title, original_title, overview,
                 poster_path, backdrop_path,
-                rating, release_date, parsed_title, parsed_year, season, episode,
-                episode_name, episode_overview, episode_still_path, episode_meta_fetched,
+                rating, runtime_minutes, release_date, parsed_title, parsed_year, season, episode,
+                episode_name, episode_overview, episode_still_path, episode_runtime,
+                episode_meta_fetched,
                 trailer_key, trailer_fetched, missing,
                 scanned_at, updated_at
          FROM media_items WHERE uid = ?1",
@@ -411,20 +463,22 @@ pub fn find_by_uid(conn: &Connection, uid: &str) -> Option<MediaItem> {
                 poster_path: row.get(8)?,
                 backdrop_path: row.get(9)?,
                 rating: row.get(10)?,
-                release_date: row.get(11)?,
-                parsed_title: row.get(12)?,
-                parsed_year: row.get(13)?,
-                season: row.get(14)?,
-                episode: row.get(15)?,
-                episode_name: row.get(16)?,
-                episode_overview: row.get(17)?,
-                episode_still_path: row.get(18)?,
-                episode_meta_fetched: row.get::<_, i64>(19)? != 0,
-                trailer_key: row.get(20)?,
-                trailer_fetched: row.get::<_, i64>(21)? != 0,
-                missing: row.get::<_, i64>(22)? != 0,
-                scanned_at: row.get(23)?,
-                updated_at: row.get(24)?,
+                runtime_minutes: row.get(11)?,
+                release_date: row.get(12)?,
+                parsed_title: row.get(13)?,
+                parsed_year: row.get(14)?,
+                season: row.get(15)?,
+                episode: row.get(16)?,
+                episode_name: row.get(17)?,
+                episode_overview: row.get(18)?,
+                episode_still_path: row.get(19)?,
+                episode_runtime: row.get(20)?,
+                episode_meta_fetched: row.get::<_, i64>(21)? != 0,
+                trailer_key: row.get(22)?,
+                trailer_fetched: row.get::<_, i64>(23)? != 0,
+                missing: row.get::<_, i64>(24)? != 0,
+                scanned_at: row.get(25)?,
+                updated_at: row.get(26)?,
             })
         },
     )
@@ -436,13 +490,14 @@ pub fn insert_media_item(conn: &Connection, item: &MediaItem) -> SqlResult<()> {
     conn.execute(
         "INSERT OR REPLACE INTO media_items
          (uid, path, name, media_type, tmdb_id, title, original_title, overview,
-          poster_path, backdrop_path, rating, release_date, parsed_title, parsed_year,
-          season, episode,
-          episode_name, episode_overview, episode_still_path, episode_meta_fetched,
+          poster_path, backdrop_path, rating, runtime_minutes, release_date,
+          parsed_title, parsed_year, season, episode,
+          episode_name, episode_overview, episode_still_path, episode_runtime,
+          episode_meta_fetched,
           trailer_key, trailer_fetched, missing,
           scanned_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
         rusqlite::params![
             item.uid,
             item.path,
@@ -455,6 +510,7 @@ pub fn insert_media_item(conn: &Connection, item: &MediaItem) -> SqlResult<()> {
             item.poster_path,
             item.backdrop_path,
             item.rating,
+            item.runtime_minutes,
             item.release_date,
             item.parsed_title,
             item.parsed_year,
@@ -463,6 +519,7 @@ pub fn insert_media_item(conn: &Connection, item: &MediaItem) -> SqlResult<()> {
             item.episode_name,
             item.episode_overview,
             item.episode_still_path,
+            item.episode_runtime,
             if item.episode_meta_fetched {
                 1i64
             } else {
@@ -495,17 +552,19 @@ pub fn update_tmdb(
     original_title: Option<&str>,
     overview: Option<&str>,
     poster_path: Option<&str>,
-    backdrop_path: Option<&str>, // ← новое
+    backdrop_path: Option<&str>,
     rating: Option<f64>,
+    runtime_minutes: Option<u32>,
     release_date: Option<&str>,
 ) -> SqlResult<()> {
     let now = now_ts();
     conn.execute(
         "UPDATE media_items
          SET tmdb_id = ?1, title = ?2, original_title = ?3, overview = ?4,
-             poster_path = ?5, backdrop_path = ?6, rating = ?7, release_date = ?8,
-             updated_at = ?9
-         WHERE uid = ?10",
+             poster_path = ?5, backdrop_path = ?6, rating = ?7,
+             runtime_minutes = ?8, release_date = ?9,
+             updated_at = ?10
+         WHERE uid = ?11",
         rusqlite::params![
             tmdb_id,
             title,
@@ -514,6 +573,7 @@ pub fn update_tmdb(
             poster_path,
             backdrop_path,
             rating,
+            runtime_minutes,
             release_date,
             now,
             uid,
@@ -532,8 +592,9 @@ pub fn update_tmdb_for_uids(
     original_title: Option<&str>,
     overview: Option<&str>,
     poster_path: Option<&str>,
-    backdrop_path: Option<&str>, // ← новое
+    backdrop_path: Option<&str>,
     rating: Option<f64>,
+    runtime_minutes: Option<u32>,
     release_date: Option<&str>,
 ) -> SqlResult<usize> {
     let now = now_ts();
@@ -544,9 +605,10 @@ pub fn update_tmdb_for_uids(
         let affected = tx.execute(
             "UPDATE media_items
              SET tmdb_id = ?1, title = ?2, original_title = ?3, overview = ?4,
-                 poster_path = ?5, backdrop_path = ?6, rating = ?7, release_date = ?8,
-                 updated_at = ?9
-             WHERE uid = ?10",
+                 poster_path = ?5, backdrop_path = ?6, rating = ?7,
+                 runtime_minutes = ?8, release_date = ?9,
+                 updated_at = ?10
+             WHERE uid = ?11",
             rusqlite::params![
                 tmdb_id,
                 title,
@@ -555,6 +617,7 @@ pub fn update_tmdb_for_uids(
                 poster_path,
                 backdrop_path,
                 rating,
+                runtime_minutes,
                 release_date,
                 now,
                 uid,
@@ -570,8 +633,9 @@ pub fn update_tmdb_for_uids(
 pub fn get_all_media_items(conn: &Connection) -> Vec<MediaItem> {
     let mut stmt = match conn.prepare(
         "SELECT uid, path, name, media_type, tmdb_id, title, original_title, overview, poster_path, backdrop_path,
-                rating, release_date, parsed_title, parsed_year, season, episode,
-                episode_name, episode_overview, episode_still_path, episode_meta_fetched,
+                rating, runtime_minutes, release_date, parsed_title, parsed_year, season, episode,
+                episode_name, episode_overview, episode_still_path, episode_runtime,
+                episode_meta_fetched,
                 trailer_key, trailer_fetched, missing,
                 scanned_at, updated_at
          FROM media_items
@@ -594,20 +658,22 @@ pub fn get_all_media_items(conn: &Connection) -> Vec<MediaItem> {
             poster_path: row.get(8)?,
             backdrop_path: row.get(9)?,
             rating: row.get(10)?,
-            release_date: row.get(11)?,
-            parsed_title: row.get(12)?,
-            parsed_year: row.get(13)?,
-            season: row.get(14)?,
-            episode: row.get(15)?,
-            episode_name: row.get(16)?,
-            episode_overview: row.get(17)?,
-            episode_still_path: row.get(18)?,
-            episode_meta_fetched: row.get::<_, i64>(19)? != 0,
-            trailer_key: row.get(20)?,
-            trailer_fetched: row.get::<_, i64>(21)? != 0,
-            missing: row.get::<_, i64>(22)? != 0,
-            scanned_at: row.get(23)?,
-            updated_at: row.get(24)?,
+            runtime_minutes: row.get(11)?,
+            release_date: row.get(12)?,
+            parsed_title: row.get(13)?,
+            parsed_year: row.get(14)?,
+            season: row.get(15)?,
+            episode: row.get(16)?,
+            episode_name: row.get(17)?,
+            episode_overview: row.get(18)?,
+            episode_still_path: row.get(19)?,
+            episode_runtime: row.get(20)?,
+            episode_meta_fetched: row.get::<_, i64>(21)? != 0,
+            trailer_key: row.get(22)?,
+            trailer_fetched: row.get::<_, i64>(23)? != 0,
+            missing: row.get::<_, i64>(24)? != 0,
+            scanned_at: row.get(25)?,
+            updated_at: row.get(26)?,
         })
     });
 
@@ -631,8 +697,9 @@ pub fn get_all_media_items(conn: &Connection) -> Vec<MediaItem> {
 pub fn get_undefined(conn: &Connection) -> Vec<MediaItem> {
     let mut stmt = match conn.prepare(
         "SELECT uid, path, name, media_type, tmdb_id, title, original_title, overview, poster_path, backdrop_path,
-                rating, release_date, parsed_title, parsed_year, season, episode,
-       episode_name, episode_overview, episode_still_path, episode_meta_fetched, trailer_key, trailer_fetched,
+                rating, runtime_minutes, release_date, parsed_title, parsed_year, season, episode,
+                episode_name, episode_overview, episode_still_path, episode_runtime,
+                episode_meta_fetched, trailer_key, trailer_fetched,
                 scanned_at, updated_at
          FROM media_items
          WHERE tmdb_id IS NULL AND missing = 0",
@@ -654,20 +721,25 @@ pub fn get_undefined(conn: &Connection) -> Vec<MediaItem> {
             poster_path: row.get(8)?,
             backdrop_path: row.get(9)?,
             rating: row.get(10)?,
-            release_date: row.get(11)?,
-            parsed_title: row.get(12)?,
-            parsed_year: row.get(13)?,
-            season: row.get(14)?,
-            episode: row.get(15)?,
-            episode_name: row.get(16)?,
-            episode_overview: row.get(17)?,
-            episode_still_path: row.get(18)?,
-            episode_meta_fetched: row.get::<_, i64>(19)? != 0,
-            trailer_key: row.get(20)?,
-            trailer_fetched: row.get::<_, i64>(21)? != 0,
-            missing: row.get::<_, i64>(22)? != 0,
-            scanned_at: row.get(23)?,
-            updated_at: row.get(24)?,
+            runtime_minutes: row.get(11)?,
+            release_date: row.get(12)?,
+            parsed_title: row.get(13)?,
+            parsed_year: row.get(14)?,
+            season: row.get(15)?,
+            episode: row.get(16)?,
+            episode_name: row.get(17)?,
+            episode_overview: row.get(18)?,
+            episode_still_path: row.get(19)?,
+            episode_runtime: row.get(20)?,
+            episode_meta_fetched: row.get::<_, i64>(21)? != 0,
+            trailer_key: row.get(22)?,
+            trailer_fetched: row.get::<_, i64>(23)? != 0,
+            // get_undefined фильтрует `missing = 0` в SQL, но поле в структуре
+            // всё равно нужно — читаем из несуществующей колонки нельзя,
+            // поэтому в SELECT добавлен `missing` в конец.
+            missing: row.get::<_, i64>(24)? != 0,
+            scanned_at: row.get(25)?,
+            updated_at: row.get(26)?,
         })
     });
 
@@ -690,14 +762,23 @@ pub fn update_episode_meta(
     episode_name: Option<&str>,
     episode_overview: Option<&str>,
     episode_still_path: Option<&str>,
+    episode_runtime: Option<u32>,
 ) -> SqlResult<()> {
     let now = now_ts();
     conn.execute(
         "UPDATE media_items
          SET episode_name = ?1, episode_overview = ?2, episode_still_path = ?3,
-             episode_meta_fetched = 1, updated_at = ?4
-         WHERE uid = ?5",
-        rusqlite::params![episode_name, episode_overview, episode_still_path, now, uid,],
+             episode_runtime = ?4,
+             episode_meta_fetched = 1, updated_at = ?5
+         WHERE uid = ?6",
+        rusqlite::params![
+            episode_name,
+            episode_overview,
+            episode_still_path,
+            episode_runtime,
+            now,
+            uid,
+        ],
     )?;
     Ok(())
 }
@@ -749,10 +830,6 @@ pub fn clear_missing(conn: &Connection, uid: &str) -> SqlResult<()> {
 ///   - имеют `missing = 0` (уже помеченные не трогаем),
 ///   - лежат под одной из `valid_folders`,
 ///   - отсутствуют в `found_uids` (собранных со всех валидных папок).
-///
-/// `valid_folders` — только те папки из folders.json, у которых `is_dir()` = true.
-/// Это защита от отмонтированных сетевых дисков: если папка недоступна, её
-/// содержимое вообще не рассматривается.
 pub fn mark_missing_not_in(
     conn: &Connection,
     found_uids: &HashSet<String>,
@@ -799,6 +876,80 @@ pub fn path_under_folder(path: &str, folder: &str) -> bool {
     first == '\\' || first == '/'
 }
 
+// ---------------------------------------------------------------------------
+// LUMI-31: external ratings (poiskkino.dev)
+// ---------------------------------------------------------------------------
+
+/// Читает запись external_ratings по (tmdb_id, media_type).
+pub fn get_external_ratings(
+    conn: &Connection,
+    tmdb_id: u32,
+    media_type: &str,
+) -> Option<ExternalRatings> {
+    conn.query_row(
+        "SELECT tmdb_id, media_type, rating_kp, rating_imdb, series_length, fetched_at, found
+         FROM external_ratings
+         WHERE tmdb_id = ?1 AND media_type = ?2",
+        rusqlite::params![tmdb_id, media_type],
+        |row| {
+            Ok(ExternalRatings {
+                tmdb_id: row.get(0)?,
+                media_type: row.get(1)?,
+                rating_kp: row.get(2)?,
+                rating_imdb: row.get(3)?,
+                series_length: row.get(4)?,
+                fetched_at: row.get(5)?,
+                found: row.get::<_, i64>(6)? != 0,
+            })
+        },
+    )
+    .optional()
+    .unwrap_or(None)
+}
+
+/// Вставляет или обновляет запись external_ratings.
+pub fn upsert_external_ratings(conn: &Connection, r: &ExternalRatings) -> SqlResult<()> {
+    conn.execute(
+        "INSERT INTO external_ratings
+         (tmdb_id, media_type, rating_kp, rating_imdb, series_length, fetched_at, found)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(tmdb_id, media_type) DO UPDATE SET
+             rating_kp = excluded.rating_kp,
+             rating_imdb = excluded.rating_imdb,
+             series_length = excluded.series_length,
+             fetched_at = excluded.fetched_at,
+             found = excluded.found",
+        rusqlite::params![
+            r.tmdb_id,
+            r.media_type,
+            r.rating_kp,
+            r.rating_imdb,
+            r.series_length,
+            r.fetched_at,
+            if r.found { 1i64 } else { 0i64 },
+        ],
+    )?;
+    Ok(())
+}
+
+/// Средняя длительность эпизода сериала по уже загруженным `episode_runtime`.
+/// Возвращает `None`, если ни у одного эпизода длительность ещё не известна.
+/// Используется в сборке `TvShow` как fallback, когда `media_items.runtime_minutes`
+/// пуст (TMDB `episode_run_time` не дал значение).
+pub fn avg_episode_runtime(conn: &Connection, tmdb_id: u32) -> Option<u32> {
+    let avg: Option<f64> = conn
+        .query_row(
+            "SELECT AVG(episode_runtime) FROM media_items
+             WHERE tmdb_id = ?1 AND media_type = 'tv_shows' AND episode_runtime IS NOT NULL",
+            rusqlite::params![tmdb_id],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+
+    avg.map(|a| a.round() as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,6 +979,7 @@ mod tests {
             poster_path: None,
             backdrop_path: None,
             rating: None,
+            runtime_minutes: None,
             release_date: None,
             parsed_title: "T".to_string(),
             parsed_year: None,
@@ -836,6 +988,7 @@ mod tests {
             episode_name: None,
             episode_overview: None,
             episode_still_path: None,
+            episode_runtime: None,
             episode_meta_fetched: false,
             trailer_key: None,
             trailer_fetched: false,
@@ -853,11 +1006,23 @@ mod tests {
     }
 
     #[test]
-    fn ensure_column_missing_is_idempotent() {
+    fn schema_has_runtime_columns() {
         let conn = test_conn();
-        // Повторный вызов не должен падать и не должен дублировать колонку.
-        ensure_column_missing(&conn).unwrap();
-        ensure_column_missing(&conn).unwrap();
+        let mut item = sample_item("u1", "/f/a.mkv");
+        item.runtime_minutes = Some(120);
+        item.episode_runtime = Some(45);
+        insert_media_item(&conn, &item).unwrap();
+        let read = find_by_uid(&conn, "u1").unwrap();
+        assert_eq!(read.runtime_minutes, Some(120));
+        assert_eq!(read.episode_runtime, Some(45));
+    }
+
+    #[test]
+    fn ensure_media_item_columns_is_idempotent() {
+        let conn = test_conn();
+        // Повторный вызов не должен падать и не должен дублировать колонки.
+        ensure_media_item_columns(&conn).unwrap();
+        ensure_media_item_columns(&conn).unwrap();
         insert_media_item(&conn, &sample_item("u1", "/f/a.mkv")).unwrap();
     }
 
@@ -912,7 +1077,7 @@ mod tests {
         insert_media_item(&conn, &sample_item("u3", "Y:\\other\\c.mkv")).unwrap();
 
         let mut found = HashSet::new();
-        found.insert("u1".to_string()); // u1 на диске, u2 — нет, u3 вне валидных папок
+        found.insert("u1".to_string());
 
         let folders = vec!["Z:\\movies".to_string()];
         assert_eq!(mark_missing_not_in(&conn, &found, &folders).unwrap(), 1);
@@ -922,13 +1087,12 @@ mod tests {
         assert!(!find_by_uid(&conn, "u3").unwrap().missing);
     }
 
-    /// Ключевой сценарий LUMI-28: «отключил Z: → ничего не удалилось».
     #[test]
     fn mark_missing_not_in_skips_when_no_valid_folders() {
         let conn = test_conn();
         insert_media_item(&conn, &sample_item("u1", "Z:\\movies\\a.mkv")).unwrap();
         let found: HashSet<String> = HashSet::new();
-        let folders: Vec<String> = Vec::new(); // Z: недоступен → is_dir()=false
+        let folders: Vec<String> = Vec::new();
         assert_eq!(mark_missing_not_in(&conn, &found, &folders).unwrap(), 0);
         assert!(!find_by_uid(&conn, "u1").unwrap().missing);
     }
@@ -940,7 +1104,6 @@ mod tests {
         let folders = vec!["Z:\\movies".to_string()];
         let empty = HashSet::new();
         assert_eq!(mark_missing_not_in(&conn, &empty, &folders).unwrap(), 1);
-        // Второй прогон: запись уже missing=1, кандидатов нет.
         assert_eq!(mark_missing_not_in(&conn, &empty, &folders).unwrap(), 0);
     }
 
@@ -960,8 +1123,102 @@ mod tests {
         assert!(path_under_folder("Z:\\movies\\a.mkv", "Z:\\movies"));
         assert!(path_under_folder("Z:\\movies/sub/a.mkv", "Z:\\movies"));
         assert!(path_under_folder("Z:\\movies", "Z:\\movies"));
-        assert!(!path_under_folder("Z:\\movies2\\a.mkv", "Z:\\movies")); // префикс без разделителя
+        assert!(!path_under_folder("Z:\\movies2\\a.mkv", "Z:\\movies"));
         assert!(!path_under_folder("Y:\\other\\a.mkv", "Z:\\movies"));
-        assert!(!path_under_folder("Z:\\MOVIES\\a.mkv", "Z:\\movies")); // регистр
+        assert!(!path_under_folder("Z:\\MOVIES\\a.mkv", "Z:\\movies"));
+    }
+
+    // --- LUMI-31: external_ratings ---
+
+    #[test]
+    fn external_ratings_roundtrip() {
+        let conn = test_conn();
+        let r = ExternalRatings {
+            tmdb_id: 550,
+            media_type: "movie".to_string(),
+            rating_kp: Some(8.5),
+            rating_imdb: Some(8.8),
+            series_length: None,
+            fetched_at: 1_700_000_000,
+            found: true,
+        };
+        upsert_external_ratings(&conn, &r).unwrap();
+        let got = get_external_ratings(&conn, 550, "movie").unwrap();
+        assert_eq!(got.rating_kp, Some(8.5));
+        assert_eq!(got.rating_imdb, Some(8.8));
+        assert!(got.found);
+    }
+
+    #[test]
+    fn external_ratings_upsert_updates_existing() {
+        let conn = test_conn();
+        let mut r = ExternalRatings {
+            tmdb_id: 550,
+            media_type: "movie".to_string(),
+            rating_kp: Some(8.5),
+            rating_imdb: None,
+            series_length: None,
+            fetched_at: 100,
+            found: true,
+        };
+        upsert_external_ratings(&conn, &r).unwrap();
+        r.rating_imdb = Some(8.8);
+        r.fetched_at = 200;
+        upsert_external_ratings(&conn, &r).unwrap();
+        let got = get_external_ratings(&conn, 550, "movie").unwrap();
+        assert_eq!(got.rating_imdb, Some(8.8));
+        assert_eq!(got.fetched_at, 200);
+    }
+
+    #[test]
+    fn external_ratings_returns_none_for_missing_row() {
+        let conn = test_conn();
+        assert!(get_external_ratings(&conn, 999, "movie").is_none());
+    }
+
+    // --- LUMI-31: avg_episode_runtime ---
+
+    fn sample_episode(uid: &str, tmdb_id: u32, runtime: Option<u32>) -> MediaItem {
+        let mut item = sample_item(uid, &format!("/tv/{}.mkv", uid));
+        item.media_type = "tv_shows".to_string();
+        item.tmdb_id = Some(tmdb_id);
+        item.season = Some(1);
+        item.episode = Some(1);
+        item.episode_runtime = runtime;
+        item
+    }
+
+    #[test]
+    fn avg_episode_runtime_none_when_no_data() {
+        let conn = test_conn();
+        assert_eq!(avg_episode_runtime(&conn, 42), None);
+    }
+
+    #[test]
+    fn avg_episode_runtime_averages_non_null() {
+        let conn = test_conn();
+        insert_media_item(&conn, &sample_episode("e1", 42, Some(40))).unwrap();
+        insert_media_item(&conn, &sample_episode("e2", 42, Some(50))).unwrap();
+        insert_media_item(&conn, &sample_episode("e3", 42, None)).unwrap();
+        assert_eq!(avg_episode_runtime(&conn, 42), Some(45));
+    }
+
+    #[test]
+    fn avg_episode_runtime_ignores_other_shows() {
+        let conn = test_conn();
+        insert_media_item(&conn, &sample_episode("e1", 42, Some(40))).unwrap();
+        insert_media_item(&conn, &sample_episode("e2", 99, Some(120))).unwrap();
+        assert_eq!(avg_episode_runtime(&conn, 42), Some(40));
+    }
+
+    #[test]
+    fn avg_episode_runtime_ignores_movies() {
+        let conn = test_conn();
+        let mut movie = sample_item("m1", "/m/a.mkv");
+        movie.tmdb_id = Some(42);
+        movie.runtime_minutes = Some(120);
+        insert_media_item(&conn, &movie).unwrap();
+        // У фильма нет episode_runtime — AVG по tv_shows пуст.
+        assert_eq!(avg_episode_runtime(&conn, 42), None);
     }
 }

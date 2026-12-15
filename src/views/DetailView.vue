@@ -1,10 +1,10 @@
-backdrop
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { invoke, convertFileSrc } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { onKeyStroke } from '@vueuse/core'
-import type { VideoFile, TvShow, Episode } from '@/types'
+import type { VideoFile, TvShow, Episode, ExternalRatings } from '@/types'
 import { usePlayer } from '@/composables/usePlayer'
 
 const { play } = usePlayer()
@@ -58,7 +58,7 @@ const tmdbIdForBackdrop = computed<number | null>(() => {
 
 const backdropUrl = computed<string | null>(() => {
     if (backdropLocal.value) return convertFileSrc(backdropLocal.value)
-    return posterUrl.value  // fallback
+    return posterUrl.value
 })
 
 const rating = computed(() => {
@@ -70,6 +70,64 @@ const overview = computed(() => {
     if (movie.value) return movie.value.tmdb?.overview ?? null
     return show.value?.tmdb?.overview ?? null
 })
+
+// === LUMI-31: длительность и внешние рейтинги ===
+
+const externalRatings = ref<ExternalRatings | null>(null)
+const ratingsLoading = ref(false)
+
+const mediaTypeForTmdb = computed(() => (movie.value ? 'movie' : 'tv_shows'))
+const mediaTypeForRatings = computed(() => (movie.value ? 'movie' : 'tv'))
+
+const tmdbIdForRatings = computed<number | null>(() => {
+    if (movie.value) return movie.value.tmdb?.id ?? null
+    return show.value?.tmdb?.id ?? null
+})
+
+/**
+ * LUMI-31: длительность для hero.
+ * Приоритет: TMDB `runtime_minutes` → poiskkino.dev `series_length` (только tv).
+ */
+const runtimeMinutes = computed<number | null>(() => {
+    if (movie.value) return movie.value.tmdb?.runtime_minutes ?? null
+    if (show.value?.tmdb?.runtime_minutes != null) return show.value.tmdb.runtime_minutes
+    return externalRatings.value?.series_length ?? null
+})
+
+/** Рейтинг Кинопоиска / IMDb — только из внешних рейтингов. */
+const ratingKp = computed<number | null>(() => externalRatings.value?.rating_kp ?? null)
+const ratingImdb = computed<number | null>(() => externalRatings.value?.rating_imdb ?? null)
+
+const hasAnyExternalRating = computed(
+    () => ratingKp.value != null || ratingImdb.value != null
+)
+
+function formatRuntime(minutes: number | null | undefined): string {
+    if (!minutes || minutes <= 0) return ''
+    const h = Math.floor(minutes / 60)
+    const m = minutes % 60
+    if (h > 0 && m > 0) return `${h} ч ${m} мин`
+    if (h > 0) return `${h} ч`
+    return `${m} мин`
+}
+
+async function loadExternalRatings() {
+    const id = tmdbIdForRatings.value
+    if (!id) return
+    ratingsLoading.value = true
+    try {
+        const r = await invoke<ExternalRatings>('ensure_external_ratings', {
+            tmdbId: id,
+            mediaType: mediaTypeForRatings.value,
+        })
+        externalRatings.value = r
+    } catch (e) {
+        console.warn('[DetailView] ensure_external_ratings failed:', e)
+        externalRatings.value = null
+    } finally {
+        ratingsLoading.value = false
+    }
+}
 
 const resumeMoviePosition = computed(() => {
     if (!movie.value) return null
@@ -88,10 +146,6 @@ const trailerState = ref<TrailerState>('loading')
 const trailerKey = ref<string | null>(null)
 const trailerThumb = ref<string | null>(null)
 
-const mediaTypeForTmdb = computed(() =>
-    movie.value ? 'movie' : 'tv_shows'
-)
-
 const tmdbIdForTrailer = computed<number | null>(() => {
     if (movie.value) return movie.value.tmdb?.id ?? null
     return show.value?.tmdb?.id ?? null
@@ -99,8 +153,6 @@ const tmdbIdForTrailer = computed<number | null>(() => {
 
 const uidForTrailer = computed<string | null>(() => {
     if (movie.value) return movie.value.uid
-    // для сериала берём первый эпизод — трейлер шоу-level,
-    // но uid нужен как ключ в media_items; любая серия шоу сойдёт
     const first = show.value?.seasons[0]?.episodes[0]
     return first?.uid ?? null
 })
@@ -149,7 +201,6 @@ async function loadTrailer() {
         trailerKey.value = key
         trailerState.value = 'available'
 
-        // Thumbnail — best-effort, не блокирует кнопку
         try {
             const path = await invoke<string>('get_trailer_thumbnail', {
                 tmdbId,
@@ -162,7 +213,6 @@ async function loadTrailer() {
         }
     } catch (e) {
         console.error('[DetailView] fetch_trailer failed:', e)
-        // Ошибку трактуем как «трейлера нет» — на следующем заходе попробуем ещё раз
         trailerState.value = 'hidden'
     }
 }
@@ -179,7 +229,6 @@ async function loadBackdrop() {
         backdropLocal.value = local
     } catch (e) {
         console.warn('[DetailView] get_backdrop failed:', e)
-        // остаёмся на постере
     }
 }
 
@@ -253,9 +302,38 @@ async function mapLimit<T, R>(
     return results
 }
 
+// === LUMI-31: слушатель события обновления внешних рейтингов ===
+
+let unlistenRatings: UnlistenFn | null = null
+
 onMounted(async () => {
-    await loadTrailer()
-    await Promise.all([loadTrailer(), loadBackdrop()])
+    // Слушаем обновления рейтингов для нашего тайтла.
+    // (Событие приходит и от нашего собственного запроса — обновление идемпотентно.)
+    unlistenRatings = await listen<{
+        tmdb_id: number
+        media_type: string
+        rating_kp: number | null
+        rating_imdb: number | null
+        series_length: number | null
+        found: boolean
+    }>('external_ratings_updated', (event) => {
+        const p = event.payload
+        if (p.tmdb_id !== tmdbIdForRatings.value) return
+        if (p.media_type !== mediaTypeForRatings.value) return
+        externalRatings.value = {
+            rating_kp: p.rating_kp,
+            rating_imdb: p.rating_imdb,
+            series_length: p.series_length,
+            fetched_at: Math.floor(Date.now() / 1000),
+            found: p.found,
+        }
+    })
+
+    await Promise.all([
+        loadTrailer(),
+        loadBackdrop(),
+        loadExternalRatings(),
+    ])
 
     if (!show.value || !show.value.tmdb) return
 
@@ -267,7 +345,7 @@ onMounted(async () => {
         }
     }
 
-    // Этап 1: fetch meta
+    // Этап 1: fetch meta (+ runtime эпизода из LUMI-31)
     const needMeta = all.filter((x) => !x.ep.episode_meta_fetched)
     if (needMeta.length) {
         console.log(`[DetailView] fetching meta for ${needMeta.length} episodes`)
@@ -278,6 +356,7 @@ onMounted(async () => {
                     overview: string | null
                     still_url: string | null
                     still_path: string | null
+                    runtime: number | null
                 }>('fetch_episode_meta', {
                     tmdbId,
                     season: x.season,
@@ -287,6 +366,7 @@ onMounted(async () => {
                 x.ep.episode_name = meta.name
                 x.ep.episode_overview = meta.overview
                 x.ep.episode_still_path = meta.still_path
+                x.ep.episode_runtime = meta.runtime
                 x.ep.episode_meta_fetched = true
             } catch (e) {
                 console.error(`[DetailView] fetch_episode_meta failed for ${x.ep.uid}:`, e)
@@ -316,6 +396,13 @@ onMounted(async () => {
         })
     }
 })
+
+onUnmounted(() => {
+    if (unlistenRatings) {
+        unlistenRatings()
+        unlistenRatings = null
+    }
+})
 </script>
 
 <template>
@@ -337,8 +424,23 @@ onMounted(async () => {
                         <span v-if="year" class="hero-year">({{ year }})</span>
                     </h1>
 
-                    <div v-if="rating" class="hero-rating">
-                        ★ {{ rating.toFixed(1) }}
+                    <!-- LUMI-31: рейтинги. TMDB — как референс, внешние — из poiskkino.dev. -->
+                    <div class="hero-ratings">
+                        <span v-if="rating" class="rating-item rating-tmdb" title="TMDB">
+                            TMDB ★ {{ rating.toFixed(1) }}
+                        </span>
+                        <span v-if="ratingKp != null" class="rating-item rating-kp" title="Кинопоиск">
+                            КП ★ {{ ratingKp.toFixed(1) }}
+                        </span>
+                        <span v-if="ratingImdb != null" class="rating-item rating-imdb" title="IMDb">
+                            IMDb ★ {{ ratingImdb.toFixed(1) }}
+                        </span>
+                        <span v-if="ratingsLoading" class="rating-item rating-loading">…</span>
+                    </div>
+
+                    <!-- LUMI-31: длительность. Приоритет — TMDB, fallback — poiskkino.dev для сериала. -->
+                    <div v-if="runtimeMinutes" class="hero-runtime">
+                        {{ isMovie ? '' : 'Серия: ' }}{{ formatRuntime(runtimeMinutes) }}
                     </div>
 
                     <div v-if="show" class="hero-progress">
@@ -408,7 +510,12 @@ onMounted(async () => {
                             <div v-else class="ep-thumb-placeholder">▶</div>
                         </div>
                         <div class="ep-info">
-                            <div class="ep-number">{{ episodeLabel(ep) }}</div>
+                            <div class="ep-number">
+                                {{ episodeLabel(ep) }}
+                                <span v-if="ep.episode_runtime" class="ep-runtime">
+                                    · {{ formatRuntime(ep.episode_runtime) }}
+                                </span>
+                            </div>
                             <div class="ep-name">{{ ep.episode_name || ep.name }}</div>
                         </div>
                         <span v-if="ep.watched" class="ep-watched">✓</span>
@@ -469,10 +576,8 @@ onMounted(async () => {
     display: flex;
     gap: 3rem;
     align-items: flex-end;
-    /* карточка прижата к низу */
     width: 100%;
     max-width: 1600px;
-    /* было 1400, чуть шире под большой экран */
     margin: 0 auto;
 }
 
@@ -520,10 +625,47 @@ onMounted(async () => {
     font-size: 2rem;
 }
 
-.hero-rating {
+/* LUMI-31: рейтинги */
+.hero-ratings {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-bottom: 0.75rem;
+    font-size: 1.1rem;
+}
+
+.rating-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.25rem 0.7rem;
+    border-radius: 6px;
+    background: #2a2e35;
+    border: 1px solid #3a3f47;
+    color: #e6e6e6;
+}
+
+.rating-tmdb {
     color: #ffd166;
-    font-size: 1.5rem;
-    margin-bottom: 1.25rem;
+}
+
+.rating-kp {
+    color: #ff8c00;
+}
+
+.rating-imdb {
+    color: #f5c518;
+}
+
+.rating-loading {
+    color: #666;
+}
+
+/* LUMI-31: длительность */
+.hero-runtime {
+    color: #aaa;
+    font-size: 1.05rem;
+    margin-bottom: 0.75rem;
 }
 
 .hero-progress {
@@ -543,7 +685,6 @@ onMounted(async () => {
 .hero-tags {
     display: flex;
     gap: 0.75rem;
-    /* было 0.5 */
     flex-wrap: wrap;
     margin-bottom: 1.5rem;
 }
@@ -551,12 +692,10 @@ onMounted(async () => {
 .hero-tags span {
     background: #2a2e35;
     border: 1px solid #3a3f47;
-    /* ← добавить */
     padding: 0.35rem 0.75rem;
     border-radius: 4px;
     font-size: 1rem;
     color: #ccc;
-    /* было #aaa, чуть ярче */
 }
 
 .hero-path {
@@ -668,6 +807,12 @@ onMounted(async () => {
     color: #4a9eff;
     font-family: monospace;
     font-size: 0.85rem;
+}
+
+.ep-runtime {
+    color: #888;
+    font-weight: 400;
+    font-family: inherit;
 }
 
 .ep-name {

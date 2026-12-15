@@ -15,6 +15,8 @@ export interface TmdbInfo {
   backdrop_path: string | null
   poster_local: string | null
   rating: number | null
+  /** LUMI-31: длительность фильма (минуты) или средняя длительность эпизода сериала. */
+  runtime_minutes: number | null
 }
 
 export interface VideoFile {
@@ -31,7 +33,7 @@ export interface VideoFile {
 }
 
 export interface Episode {
-  uid: string 
+  uid: string
   number: number
   path: string
   name: string
@@ -44,6 +46,8 @@ export interface Episode {
   episode_still_local: string | null
   episode_still_path: string | null
   episode_meta_fetched: boolean
+  /** LUMI-31: длительность эпизода (минуты, TMDB runtime). */
+  episode_runtime: number | null
 }
 
 export interface Season {
@@ -90,6 +94,7 @@ export interface MatchResult {
   overview: string | null
   poster_url: string | null
   rating: number | null
+  runtime_minutes: number | null
 }
 
 export interface UndefinedItem {
@@ -99,4 +104,13 @@ export interface UndefinedItem {
   display_title: string
   media_type: 'movie' | 'tv_shows'
   year: number | null
+}
+
+/** LUMI-31: внешние рейтинги из poiskkino.dev. */
+export interface ExternalRatings {
+  rating_kp: number | null
+  rating_imdb: number | null
+  series_length: number | null
+  fetched_at: number
+  found: boolean
 }
